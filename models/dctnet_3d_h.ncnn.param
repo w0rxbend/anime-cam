@@ -1,0 +1,65 @@
+7767517
+63 78
+Input                    in0                      0 1 in0
+BinaryOp                 norm_div                 1 1 in0 norm_div_o 0=3 1=1 2=1.275000000e+02
+BinaryOp                 norm_sub                 1 1 norm_div_o norm_sub_o 0=1 1=1 2=1.000000000e+00
+Split                    split_norm_sub_o         1 5 norm_sub_o norm_sub_o_s0 norm_sub_o_s1 norm_sub_o_s2 norm_sub_o_s3 norm_sub_o_s4
+Convolution              Conv                     1 1 norm_sub_o_s0 Conv_o 0=32 1=7 2=1 3=1 5=1 6=4704 4=3 9=2 -23310=1,2.000000e-01
+Split                    split_Conv_o             1 2 Conv_o Conv_o_s0 Conv_o_s1
+Convolution              Conv_1                   1 1 Conv_o_s0 Conv_1_o 0=32 1=3 2=1 3=2 5=1 6=9216 4=0 15=1 14=0 16=1 9=2 -23310=1,2.000000e-01
+Convolution              Conv_2                   1 1 Conv_1_o Conv_2_o 0=64 1=3 2=1 3=1 5=1 6=18432 4=1 9=2 -23310=1,2.000000e-01
+Split                    split_Conv_2_o           1 2 Conv_2_o Conv_2_o_s0 Conv_2_o_s1
+Convolution              Conv_3                   1 1 Conv_2_o_s0 Conv_3_o 0=64 1=3 2=1 3=2 5=1 6=36864 4=0 15=1 14=0 16=1 9=2 -23310=1,2.000000e-01
+Convolution              Conv_4                   1 1 Conv_3_o Conv_4_o 0=128 1=3 2=1 3=1 5=1 6=73728 4=1 9=2 -23310=1,2.000000e-01
+Split                    split_Conv_4_o           1 2 Conv_4_o Conv_4_o_s0 Conv_4_o_s1
+Convolution              block_0_conv1            1 1 Conv_4_o_s0 block_0_conv1_o 0=128 1=3 2=1 3=1 5=1 6=147456 4=1 9=2 -23310=1,2.000000e-01
+Convolution              block_0_conv2            1 1 block_0_conv1_o block_0_conv2_o 0=128 1=3 2=1 3=1 5=1 6=147456 4=1
+BinaryOp                 block_0_add              2 1 block_0_conv2_o Conv_4_o_s1 block_0_add_o 0=0
+Split                    split_block_0_add_o      1 2 block_0_add_o block_0_add_o_s0 block_0_add_o_s1
+Convolution              block_1_conv1            1 1 block_0_add_o_s0 block_1_conv1_o 0=128 1=3 2=1 3=1 5=1 6=147456 4=1 9=2 -23310=1,2.000000e-01
+Convolution              block_1_conv2            1 1 block_1_conv1_o block_1_conv2_o 0=128 1=3 2=1 3=1 5=1 6=147456 4=1
+BinaryOp                 block_1_add              2 1 block_1_conv2_o block_0_add_o_s1 block_1_add_o 0=0
+Split                    split_block_1_add_o      1 2 block_1_add_o block_1_add_o_s0 block_1_add_o_s1
+Convolution              block_2_conv1            1 1 block_1_add_o_s0 block_2_conv1_o 0=128 1=3 2=1 3=1 5=1 6=147456 4=1 9=2 -23310=1,2.000000e-01
+Convolution              block_2_conv2            1 1 block_2_conv1_o block_2_conv2_o 0=128 1=3 2=1 3=1 5=1 6=147456 4=1
+BinaryOp                 block_2_add              2 1 block_2_conv2_o block_1_add_o_s1 block_2_add_o 0=0
+Split                    split_block_2_add_o      1 2 block_2_add_o block_2_add_o_s0 block_2_add_o_s1
+Convolution              block_3_conv1            1 1 block_2_add_o_s0 block_3_conv1_o 0=128 1=3 2=1 3=1 5=1 6=147456 4=1 9=2 -23310=1,2.000000e-01
+Convolution              block_3_conv2            1 1 block_3_conv1_o block_3_conv2_o 0=128 1=3 2=1 3=1 5=1 6=147456 4=1
+BinaryOp                 block_3_add              2 1 block_3_conv2_o block_2_add_o_s1 block_3_add_o 0=0
+Convolution              Conv_5                   1 1 block_3_add_o Conv_5_o 0=64 1=3 2=1 3=1 5=1 6=73728 4=1 9=2 -23310=1,2.000000e-01
+Padding                  up1_pad                  1 1 Conv_5_o up1_pad_o 0=0 1=1 2=0 3=1 4=1
+DeconvolutionDepthWise   up1                      1 1 up1_pad_o up1_o 0=64 1=3 2=1 3=2 4=1 15=2 14=1 16=2 5=0 6=576 7=64
+BinaryOp                 add_up1                  2 1 up1_o Conv_2_o_s1 add_up1_o 0=0
+Convolution              Conv_6                   1 1 add_up1_o Conv_6_o 0=64 1=3 2=1 3=1 5=1 6=36864 4=1 9=2 -23310=1,2.000000e-01
+Convolution              Conv_7                   1 1 Conv_6_o Conv_7_o 0=32 1=3 2=1 3=1 5=1 6=18432 4=1 9=2 -23310=1,2.000000e-01
+Padding                  up2_pad                  1 1 Conv_7_o up2_pad_o 0=0 1=1 2=0 3=1 4=1
+DeconvolutionDepthWise   up2                      1 1 up2_pad_o up2_o 0=32 1=3 2=1 3=2 4=1 15=2 14=1 16=2 5=0 6=288 7=32
+BinaryOp                 add_up2                  2 1 up2_o Conv_o_s1 add_up2_o 0=0
+Convolution              Conv_8                   1 1 add_up2_o Conv_8_o 0=32 1=3 2=1 3=1 5=1 6=9216 4=1 9=2 -23310=1,2.000000e-01
+Convolution              Conv_9                   1 1 Conv_8_o Conv_9_o 0=3 1=7 2=1 3=1 5=1 6=4704 4=3
+Split                    split_Conv_9_o           1 2 Conv_9_o Conv_9_o_s0 Conv_9_o_s1
+Pooling                  gf_mean_x                1 1 norm_sub_o_s1 gf_mean_x_o 0=1 1=3 2=1 3=1 5=1 6=0
+Split                    split_gf_mean_x_o        1 3 gf_mean_x_o gf_mean_x_o_s0 gf_mean_x_o_s1 gf_mean_x_o_s2
+Pooling                  gf_mean_y                1 1 Conv_9_o_s0 gf_mean_y_o 0=1 1=3 2=1 3=1 5=1 6=0
+Split                    split_gf_mean_y_o        1 2 gf_mean_y_o gf_mean_y_o_s0 gf_mean_y_o_s1
+BinaryOp                 gf_xy                    2 1 norm_sub_o_s2 Conv_9_o_s1 gf_xy_o 0=2
+Pooling                  gf_mean_xy               1 1 gf_xy_o gf_mean_xy_o 0=1 1=3 2=1 3=1 5=1 6=0
+BinaryOp                 gf_mxmy                  2 1 gf_mean_x_o_s0 gf_mean_y_o_s0 gf_mxmy_o 0=2
+BinaryOp                 gf_cov                   2 1 gf_mean_xy_o gf_mxmy_o gf_cov_o 0=1
+UnaryOp                  gf_xx                    1 1 norm_sub_o_s3 gf_xx_o 0=4
+Pooling                  gf_mean_xx               1 1 gf_xx_o gf_mean_xx_o 0=1 1=3 2=1 3=1 5=1 6=0
+UnaryOp                  gf_mxmx                  1 1 gf_mean_x_o_s1 gf_mxmx_o 0=4
+BinaryOp                 gf_var                   2 1 gf_mean_xx_o gf_mxmx_o gf_var_o 0=1
+BinaryOp                 gf_var_eps               1 1 gf_var_o gf_var_eps_o 0=0 1=1 2=4.999999888e-03
+BinaryOp                 gf_A                     2 1 gf_cov_o gf_var_eps_o gf_A_o 0=3
+Split                    split_gf_A_o             1 2 gf_A_o gf_A_o_s0 gf_A_o_s1
+BinaryOp                 gf_Amx                   2 1 gf_A_o_s0 gf_mean_x_o_s2 gf_Amx_o 0=2
+BinaryOp                 gf_b                     2 1 gf_mean_y_o_s1 gf_Amx_o gf_b_o 0=1
+Pooling                  gf_mean_A                1 1 gf_A_o_s1 gf_mean_A_o 0=1 1=3 2=1 3=1 5=1 6=0
+BinaryOp                 gf_Ax                    2 1 gf_mean_A_o norm_sub_o_s4 gf_Ax_o 0=2
+Pooling                  gf_mean_b                1 1 gf_b_o gf_mean_b_o 0=1 1=3 2=1 3=1 5=1 6=0
+BinaryOp                 gf_out                   2 1 gf_Ax_o gf_mean_b_o gf_out_o 0=0
+Clip                     clip                     1 1 gf_out_o clip_o 0=-9.999989867e-01 1=9.999989867e-01
+BinaryOp                 post_add                 1 1 clip_o post_add_o 0=0 1=1 2=1.000000000e+00
+BinaryOp                 post_mul                 1 1 post_add_o out0 0=2 1=1 2=1.275000000e+02

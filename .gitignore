@@ -1,0 +1,11 @@
+build/
+build-*/
+dist/
+third_party/
+__pycache__/
+.venv/
+*.jpg
+*.png
+!models/test.jpg
+# Optional external style weights (non-commercial licence): never commit them.
+models/agv3_*

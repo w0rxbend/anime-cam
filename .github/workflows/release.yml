@@ -1,0 +1,533 @@
+name: Build & Release (Self-Contained Linux)
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      version_override:
+        description: "Optional version string for dry-run build (e.g. 0.1.0-rc1)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+jobs:
+  build:
+    name: Build & Verify (linux-${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-22.04
+          - arch: arm64
+            runner: ubuntu-22.04-arm
+
+    env:
+      CCACHE_COMPRESS: 1
+      CCACHE_MAXSIZE: 1G
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Configure ccache environment
+        env:
+          CCACHE_DIR_PATH: ${{ runner.temp }}/ccache
+          CCACHE_BASEDIR_PATH: ${{ github.workspace }}
+        run: |
+          printf 'CCACHE_DIR=%s\n' "${CCACHE_DIR_PATH}" >> "${GITHUB_ENV}"
+          printf 'CCACHE_BASEDIR=%s\n' "${CCACHE_BASEDIR_PATH}" >> "${GITHUB_ENV}"
+
+      - name: Install build & packaging dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential \
+            g++-12 \
+            cmake \
+            ninja-build \
+            pkg-config \
+            libturbojpeg0-dev \
+            ccache \
+            dpkg-dev \
+            file \
+            shellcheck \
+            git \
+            ca-certificates
+
+      - name: Resolve pinned ncnn commit from CMakeLists.txt
+        id: ncnn-pin
+        run: |
+          NCNN_COMMIT="$(awk '/^set\(ANIMECAM_NCNN_COMMIT / { sub(/\).*$/, "", $2); print $2; exit }' CMakeLists.txt)"
+          if [[ ! "${NCNN_COMMIT}" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "ERROR: Could not parse a full 40-hex ANIMECAM_NCNN_COMMIT from CMakeLists.txt (got '${NCNN_COMMIT}')" >&2
+            exit 1
+          fi
+          echo "Pinned ncnn commit: ${NCNN_COMMIT}"
+          echo "commit=${NCNN_COMMIT}" >> "${GITHUB_OUTPUT}"
+
+      - name: Cache ncnn source (pinned commit + glslang submodule)
+        id: cache-ncnn
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: third_party/ncnn
+          key: ncnn-git-${{ steps.ncnn-pin.outputs.commit }}
+
+      - name: Fetch ncnn source if not cached
+        if: steps.cache-ncnn.outputs.cache-hit != 'true'
+        env:
+          NCNN_COMMIT: ${{ steps.ncnn-pin.outputs.commit }}
+        run: |
+          NCNN_REPO="https://github.com/Tencent/ncnn.git"
+          TMP_DIR=""
+          trap 'rm -rf -- ${TMP_DIR:+"${TMP_DIR}"}' EXIT
+          mkdir -p third_party
+          TMP_DIR="$(mktemp -d "third_party/.ncnn-git.XXXXXX")"
+          git -C "${TMP_DIR}" init -q
+          git -C "${TMP_DIR}" remote add origin "${NCNN_REPO}"
+          git -C "${TMP_DIR}" -c protocol.version=2 fetch -q --depth 1 origin "${NCNN_COMMIT}"
+          git -C "${TMP_DIR}" -c advice.detachedHead=false checkout -q --detach FETCH_HEAD
+          ACTUAL_COMMIT="$(git -C "${TMP_DIR}" rev-parse HEAD)"
+          if [[ "${ACTUAL_COMMIT}" != "${NCNN_COMMIT}" ]]; then
+            echo "ERROR: Fetched ncnn commit '${ACTUAL_COMMIT}' does not match pinned '${NCNN_COMMIT}'" >&2
+            exit 1
+          fi
+          # Only glslang is needed (NCNN_SYSTEM_GLSLANG=OFF); pybind11 is unused (NCNN_PYTHON=OFF).
+          git -C "${TMP_DIR}" submodule update --init --depth 1 glslang
+          if [[ ! -f "${TMP_DIR}/glslang/CMakeLists.txt" ]]; then
+            echo "ERROR: ncnn glslang submodule checkout is incomplete" >&2
+            exit 1
+          fi
+          chmod 0755 -- "${TMP_DIR}"
+          rm -rf -- third_party/ncnn
+          mv -- "${TMP_DIR}" third_party/ncnn
+          TMP_DIR=""
+
+      - name: Verify ncnn checkout matches the pinned commit
+        env:
+          NCNN_COMMIT: ${{ steps.ncnn-pin.outputs.commit }}
+        run: |
+          ACTUAL_COMMIT="$(git -C third_party/ncnn rev-parse HEAD)"
+          echo "third_party/ncnn HEAD: ${ACTUAL_COMMIT}"
+          [[ "${ACTUAL_COMMIT}" == "${NCNN_COMMIT}" ]]
+          test -f third_party/ncnn/glslang/CMakeLists.txt
+
+      - name: Cache ccache (${{ matrix.arch }})
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ runner.temp }}/ccache
+          key: ccache-v1-${{ matrix.arch }}-${{ hashFiles('CMakeLists.txt', 'cmake/**', 'src/**', 'tests/**', 'models/SHA256SUMS') }}
+          restore-keys: |
+            ccache-v1-${{ matrix.arch }}-
+
+      - name: Validate packaging script syntax
+        run: |
+          bash -n scripts/package.sh
+          shellcheck scripts/package.sh
+
+      - name: Build, test, and package self-contained artifacts
+        env:
+          TARGET_ARCH: ${{ matrix.arch }}
+          # Built on Ubuntu 22.04: the binary must not need a newer glibc than its 2.35.
+          GLIBC_CEILING: "2.35"
+          REF_NAME: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          VERSION_OVERRIDE: ${{ inputs.version_override }}
+          CMAKE_C_COMPILER_LAUNCHER: ccache
+          CMAKE_CXX_COMPILER_LAUNCHER: ccache
+        run: |
+          if [[ -n "${VERSION_OVERRIDE}" ]]; then
+            export ANIMECAM_VERSION="${VERSION_OVERRIDE}"
+          elif [[ "${REF_TYPE}" == "tag" ]]; then
+            TAG_REGEX='^v[0-9]+(\.[0-9]+)*(-[0-9A-Za-z]+(\.[0-9A-Za-z]+)*)?$'
+            if [[ ! "${REF_NAME}" =~ ${TAG_REGEX} ]]; then
+              echo "ERROR: Invalid release tag '${REF_NAME}' (must match ${TAG_REGEX})" >&2
+              exit 1
+            fi
+            export ANIMECAM_VERSION="${REF_NAME}"
+          fi
+          bash ./scripts/package.sh
+          ccache -s || true
+
+      - name: Run ASan+UBSan unit tests
+        env:
+          CMAKE_C_COMPILER_LAUNCHER: ccache
+          CMAKE_CXX_COMPILER_LAUNCHER: ccache
+        run: |
+          cmake -S . -B build-asan -G Ninja \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DANIMECAM_SANITIZERS=ON \
+            -DANIMECAM_EMBED_MODELS=ON \
+            -DANIMECAM_STATIC_TURBOJPEG=ON
+          JOBS="$(nproc)"
+          cmake --build build-asan -j"${JOBS}"
+          ctest --test-dir build-asan --output-on-failure --no-tests=error
+
+      - name: Run TSan unit tests (tsan_safe)
+        env:
+          CMAKE_C_COMPILER_LAUNCHER: ccache
+          CMAKE_CXX_COMPILER_LAUNCHER: ccache
+        run: |
+          # GCC 12 ships libtsan2, avoiding GCC 11 libtsan0's glibc 2.35 pthread_mutex_unlock interception bug on Ubuntu 22.04.
+          cmake -S . -B build-tsan -G Ninja \
+            -DCMAKE_C_COMPILER=gcc-12 \
+            -DCMAKE_CXX_COMPILER=g++-12 \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DANIMECAM_TSAN=ON \
+            -DANIMECAM_EMBED_MODELS=OFF \
+            -DANIMECAM_STATIC_TURBOJPEG=ON
+          JOBS="$(nproc)"
+          cmake --build build-tsan -j"${JOBS}" --target tsan_safe_tests
+          setarch "$(uname -m)" -R ctest --test-dir build-tsan -L tsan_safe --output-on-failure --no-tests=error
+
+      - name: Verify standalone binary from empty directory (zero external files)
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          BIN="${GITHUB_WORKSPACE}/dist/anime-cam-linux-${ARCH}"
+          EMPTY_DIR="$(mktemp -d -- "${RUNNER_TEMP:-/tmp}/anime-cam-isolated-${ARCH}.XXXXXX")"
+          trap 'rm -rf -- "${EMPTY_DIR}"' EXIT
+          cp -- "${BIN}" "${EMPTY_DIR}/anime-cam"
+          chmod 0755 -- "${EMPTY_DIR}/anime-cam"
+
+          echo "--- Binary metadata ---"
+          file "${EMPTY_DIR}/anime-cam"
+          ls -lh "${EMPTY_DIR}/anime-cam"
+
+          echo "--- Shared libraries (ldd) ---"
+          ldd "${EMPTY_DIR}/anime-cam"
+
+          echo "--- Max GLIBC symbol versions ---"
+          LC_ALL=C readelf --version-info "${EMPTY_DIR}/anime-cam" | grep -oE 'GLIBC_[0-9.]+' | sort -Vu | tail -n 5
+
+          echo "--- Non-executable GNU_STACK hardening check ---"
+          STACK_FLAGS="$(LC_ALL=C readelf -W -l "${EMPTY_DIR}/anime-cam" | awk '$1 == "GNU_STACK" { print $7 }')"
+          echo "GNU_STACK flags: ${STACK_FLAGS}"
+          if [[ "${STACK_FLAGS}" != "RW" ]]; then
+            echo "ERROR: Expected non-executable GNU_STACK flags 'RW', got '${STACK_FLAGS}'!" >&2
+            exit 1
+          fi
+
+          echo "--- Headless CLI & embedded model inference tests (isolated CWD) ---"
+          VER_OUT="$(cd "${EMPTY_DIR}" && env -u DISPLAY -u WAYLAND_DISPLAY ./anime-cam --version)"
+          echo "${VER_OUT}"
+          [[ "${VER_OUT}" == "anime-cam "*" (self-contained, "*" embedded models)" ]]
+
+          HELP_OUT="$(cd "${EMPTY_DIR}" && env -u DISPLAY -u WAYLAND_DISPLAY ./anime-cam --help)"
+          printf '%s\n' "${HELP_OUT}" | sed -n '1,6p'
+
+          STYLES_OUT="$(cd "${EMPTY_DIR}" && env -u DISPLAY -u WAYLAND_DISPLAY ./anime-cam --list-styles)"
+          printf '%s\n' "${STYLES_OUT}"
+          for style in anime 3d handdrawn sketch artstyle design illustration paint; do
+            if ! grep -Eq "^  ${style} " <<< "${STYLES_OUT}"; then
+              echo "ERROR: --list-styles does not list style '${style}'" >&2
+              exit 1
+            fi
+          done
+          if grep -q 'embedded: no' <<< "${STYLES_OUT}"; then
+            echo "ERROR: --list-styles reports a style whose models are not embedded" >&2
+            exit 1
+          fi
+          if ! grep -Eq '^  artstyle .*\(default\)$' <<< "${STYLES_OUT}"; then
+            echo "ERROR: --list-styles does not mark artstyle as the default style" >&2
+            exit 1
+          fi
+          grep -Fq 'Regions (--region): face (default), eyes' <<< "${STYLES_OUT}"
+
+          # The optional ghibli style is never embedded. With an empty data directory it must be
+          # listed as not installed, and asking for it must fail cleanly.
+          NO_MODELS=(env -u DISPLAY -u WAYLAND_DISPLAY -u ANIME_CAM_MODELS
+                     HOME="${EMPTY_DIR}/home" XDG_DATA_HOME="${EMPTY_DIR}/home/data" XDG_DATA_DIRS="${EMPTY_DIR}/home/share")
+          mkdir -p -- "${EMPTY_DIR}/home"
+          GHIBLI_OUT="$(cd "${EMPTY_DIR}" && "${NO_MODELS[@]}" ./anime-cam --list-styles)"
+          grep -Eq '^  ghibli ' <<< "${GHIBLI_OUT}"
+          grep -Fq 'external: not installed' <<< "${GHIBLI_OUT}"
+          if (cd "${EMPTY_DIR}" && "${NO_MODELS[@]}" ./anime-cam --cpu --quiet --style ghibli --image "${GITHUB_WORKSPACE}/models/test.jpg" --out "${EMPTY_DIR}/out-ghibli.jpg") 2> "${EMPTY_DIR}/ghibli.err"; then
+            echo "ERROR: --style ghibli succeeded although its external model is not installed" >&2
+            exit 1
+          fi
+          cat "${EMPTY_DIR}/ghibli.err"
+          grep -Fq "style 'ghibli' needs an external model that is not installed" "${EMPTY_DIR}/ghibli.err"
+
+          (cd "${EMPTY_DIR}" && env -u DISPLAY -u WAYLAND_DISPLAY ./anime-cam --list-devices)
+
+          # One-shot stylization on CPU (runners have no Vulkan device) using only embedded models:
+          # the default style (artstyle, DCT-Net head model run twice), anime (separate head and
+          # background models), paint (AnimeGANv2) and the eyes-only region.
+          check_image() {
+            local name="$1" expect="$2"
+            shift 2
+            local out_jpg="${EMPTY_DIR}/out-${name}.jpg" summary size
+            summary="$(cd "${EMPTY_DIR}" && env -u DISPLAY -u WAYLAND_DISPLAY ./anime-cam --cpu "$@" --image "${GITHUB_WORKSPACE}/models/test.jpg" --out "${out_jpg}" 2>&1)"
+            printf '%s\n' "${summary}"
+            size="$(stat -c %s -- "${out_jpg}")"
+            if (( size < 20000 )); then
+              echo "ERROR: --image wrote only ${size} bytes to '${out_jpg}'" >&2
+              exit 1
+            fi
+            grep -q 'JPEG image data' <<< "$(file -- "${out_jpg}")"
+            grep -Fq -- "${expect}" <<< "${summary}"
+          }
+          check_image default "style artstyle, faces 1, region face"
+          check_image anime "style anime, faces 1, region face" --style anime
+          check_image paint "style paint, faces 1, region face" --style paint
+          check_image eyes "style 3d, faces 1, region eyes" --style 3d --region eyes
+
+          echo "--- Verify .tar.gz and .deb packages ---"
+          TAR_LIST="$(tar -tzf "${GITHUB_WORKSPACE}/dist/anime-cam-linux-${ARCH}.tar.gz")"
+          printf '%s\n' "${TAR_LIST}"
+          for member in anime-cam LICENSE README.txt THIRD-PARTY-NOTICES.txt; do
+            if ! grep -Fxq "anime-cam-linux-${ARCH}/${member}" <<< "${TAR_LIST}"; then
+              echo "ERROR: tarball is missing '${member}'" >&2
+              exit 1
+            fi
+          done
+          shopt -s nullglob
+          DEB_FILES=("${GITHUB_WORKSPACE}/dist/anime-cam_"*"_${ARCH}.deb")
+          shopt -u nullglob
+          if (( ${#DEB_FILES[@]} != 1 )); then
+            echo "ERROR: Expected exactly 1 .deb package for ARCH=${ARCH}, found ${#DEB_FILES[@]}" >&2
+            if (( ${#DEB_FILES[@]} > 0 )); then
+              printf '  - %s\n' "${DEB_FILES[@]}" >&2
+            fi
+            exit 1
+          fi
+          DEB_FILE="${DEB_FILES[0]}"
+          dpkg-deb --info "${DEB_FILE}"
+          dpkg-deb --contents "${DEB_FILE}"
+          DEB_COPYRIGHT="$(dpkg-deb --fsys-tarfile "${DEB_FILE}" | tar -xO ./usr/share/doc/anime-cam/copyright)"
+          grep -Fq 'Not distributed: AnimeGANv3 Ghibli weights' <<< "${DEB_COPYRIGHT}"
+
+          echo "--- Verify per-architecture SHA-256 checksums ---"
+          (cd "${GITHUB_WORKSPACE}/dist" && sha256sum -c "SHA256SUMS-${ARCH}.txt")
+
+          {
+            echo "### Build Summary — \`linux-${ARCH}\`"
+            echo "- **Version**: \`${VER_OUT}\`"
+            echo "- **Binary Size**: \`$(du -h "${BIN}" | awk '{print $1}')\`"
+            echo "- **Archive Size**: \`$(du -h "${GITHUB_WORKSPACE}/dist/anime-cam-linux-${ARCH}.tar.gz" | awk '{print $1}')\`"
+            echo "- **Debian Package**: \`$(basename "${DEB_FILE}")\` (\`$(du -h "${DEB_FILE}" | awk '{print $1}')\`)"
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+      - name: Smoke-test artifacts in clean distribution containers
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          # Stock images with nothing installed: the binary may only need glibc.
+          IMAGES=(ubuntu:22.04 ubuntu:24.04 debian:12 fedora:latest)
+          if [[ "${ARCH}" == "amd64" ]]; then
+            IMAGES+=(archlinux:latest)  # no arm64 image
+          fi
+          shopt -s nullglob
+          DEB_FILES=("${GITHUB_WORKSPACE}/dist/anime-cam_"*"_${ARCH}.deb")
+          shopt -u nullglob
+          (( ${#DEB_FILES[@]} == 1 ))
+          DEB_NAME="$(basename -- "${DEB_FILES[0]}")"
+          for image in "${IMAGES[@]}"; do
+            echo "::group::${image}"
+            docker run --rm --network none \
+              -e ARCH="${ARCH}" -e DEB_NAME="${DEB_NAME}" \
+              -v "${GITHUB_WORKSPACE}/dist:/dist:ro" \
+              -v "${GITHUB_WORKSPACE}/models/test.jpg:/test.jpg:ro" \
+              "${image}" bash -euc '
+                is_jpeg() { [ "$(od -An -tx1 -N3 "$1" | tr -d " ")" = "ffd8ff" ] && [ "$(stat -c %s "$1")" -ge 20000 ]; }
+                bin="/dist/anime-cam-linux-${ARCH}"
+                "${bin}" --version
+                "${bin}" --list-styles | grep -E "^  artstyle .*\(default\)$"
+                "${bin}" --list-styles | grep -F "external: not installed"
+                "${bin}" --cpu --image /test.jpg --out /tmp/o.jpg
+                is_jpeg /tmp/o.jpg
+                mkdir /tmp/x && tar -xzf "${bin}.tar.gz" -C /tmp/x
+                "/tmp/x/anime-cam-linux-${ARCH}/anime-cam" --version
+                test -s "/tmp/x/anime-cam-linux-${ARCH}/THIRD-PARTY-NOTICES.txt"
+                if command -v dpkg >/dev/null 2>&1; then
+                  dpkg -i "/dist/${DEB_NAME}"
+                  [ "$(command -v anime-cam)" = /usr/bin/anime-cam ]
+                  anime-cam --version
+                  anime-cam --cpu --region eyes --image /test.jpg --out /tmp/e.jpg
+                  is_jpeg /tmp/e.jpg
+                  test -s /usr/share/doc/anime-cam/copyright
+                fi
+              '
+            echo "::endgroup::"
+          done
+
+      - name: Upload build artifacts (${{ matrix.arch }})
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: dist-linux-${{ matrix.arch }}
+          path: |
+            dist/anime-cam-linux-${{ matrix.arch }}
+            dist/anime-cam-linux-${{ matrix.arch }}.tar.gz
+            dist/anime-cam_*_${{ matrix.arch }}.deb
+            dist/SHA256SUMS-${{ matrix.arch }}.txt
+          if-no-files-found: error
+
+  release:
+    name: Attest & Publish GitHub Release
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+
+    steps:
+      - name: Download all architecture artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: dist-linux-*
+          path: release-assets
+          merge-multiple: true
+
+      - name: Assemble unified SHA256SUMS.txt & verify expected assets
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          TAG_REGEX='^v[0-9]+(\.[0-9]+)*(-[0-9A-Za-z]+(\.[0-9A-Za-z]+)*)?$'
+          if [[ ! "${TAG}" =~ ${TAG_REGEX} ]]; then
+            echo "ERROR: Invalid release tag '${TAG}' (must match ${TAG_REGEX})" >&2
+            exit 1
+          fi
+          VERSION="${TAG#v}"
+
+          cd release-assets
+          for sums in SHA256SUMS-amd64.txt SHA256SUMS-arm64.txt; do
+            if [[ ! -s "${sums}" ]]; then
+              echo "ERROR: Missing or empty checksum file '${sums}'" >&2
+              exit 1
+            fi
+          done
+          cat SHA256SUMS-amd64.txt SHA256SUMS-arm64.txt | LC_ALL=C sort -k2 > SHA256SUMS.txt
+          rm -f SHA256SUMS-*.txt
+
+          EXPECTED_FILES=(
+            "anime-cam-linux-amd64"
+            "anime-cam-linux-amd64.tar.gz"
+            "anime-cam_${VERSION}_amd64.deb"
+            "anime-cam-linux-arm64"
+            "anime-cam-linux-arm64.tar.gz"
+            "anime-cam_${VERSION}_arm64.deb"
+          )
+          for asset in "${EXPECTED_FILES[@]}"; do
+            if [[ ! -s "${asset}" ]]; then
+              echo "ERROR: Missing or empty expected release asset '${asset}'" >&2
+              exit 1
+            fi
+          done
+
+          EXPECTED_LIST="$(printf '%s\n' "${EXPECTED_FILES[@]}" | LC_ALL=C sort)"
+          SUMS_LIST="$(awk '{ sub(/^\*/, "", $2); print $2 }' SHA256SUMS.txt | LC_ALL=C sort)"
+          if [[ "${SUMS_LIST}" != "${EXPECTED_LIST}" ]]; then
+            echo "ERROR: SHA256SUMS.txt entries do not match expected release assets" >&2
+            printf 'Expected:\n%s\nActual:\n%s\n' "${EXPECTED_LIST}" "${SUMS_LIST}" >&2
+            exit 1
+          fi
+
+          ACTUAL_LIST="$(find . -maxdepth 1 -mindepth 1 -printf '%f\n' | LC_ALL=C sort)"
+          EXPECTED_DIR_LIST="$(printf '%s\n' "${EXPECTED_FILES[@]}" "SHA256SUMS.txt" | LC_ALL=C sort)"
+          if [[ "${ACTUAL_LIST}" != "${EXPECTED_DIR_LIST}" ]]; then
+            echo "ERROR: release-assets contents do not match expected release set" >&2
+            printf 'Expected:\n%s\nActual:\n%s\n' "${EXPECTED_DIR_LIST}" "${ACTUAL_LIST}" >&2
+            exit 1
+          fi
+
+          sha256sum -c SHA256SUMS.txt
+          echo "--- Release assets ---"
+          ls -lh
+          echo "--- SHA256SUMS.txt ---"
+          cat SHA256SUMS.txt
+
+      - name: Build release notes body
+        id: notes
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          TAG_REGEX='^v[0-9]+(\.[0-9]+)*(-[0-9A-Za-z]+(\.[0-9A-Za-z]+)*)?$'
+          if [[ ! "${TAG}" =~ ${TAG_REGEX} ]]; then
+            echo "ERROR: Invalid release tag '${TAG}' (must match ${TAG_REGEX})" >&2
+            exit 1
+          fi
+          VERSION="${TAG#v}"
+          AMD64_BIN_SZ="$(du -h release-assets/anime-cam-linux-amd64 | awk '{print $1}')"
+          ARM64_BIN_SZ="$(du -h release-assets/anime-cam-linux-arm64 | awk '{print $1}')"
+          AMD64_DEB="anime-cam_${VERSION}_amd64.deb"
+          ARM64_DEB="anime-cam_${VERSION}_arm64.deb"
+          AMD64_DEB_SZ="$(du -h "release-assets/${AMD64_DEB}" | awk '{print $1}')"
+          ARM64_DEB_SZ="$(du -h "release-assets/${ARM64_DEB}" | awk '{print $1}')"
+
+          IS_PRERELEASE="false"
+          if [[ "${TAG}" == *-* ]]; then
+            IS_PRERELEASE="true"
+          fi
+          echo "prerelease=${IS_PRERELEASE}" >> "${GITHUB_OUTPUT}"
+
+          cat > release-body.md <<EOF
+          ## anime-cam \`${TAG}\`: real-time anime webcam for OBS on Linux
+
+          One self-contained executable: static **ncnn** (Vulkan GPU, automatic CPU fallback), static **libturbojpeg**, and the face detector and all eight built-in styles embedded in the binary. Built on **Ubuntu 22.04**, so it needs only \`glibc >= 2.35\` (Ubuntu 22.04+, Debian 12+, Fedora, Arch) and, for the GPU path, the Vulkan loader and driver the distribution already ships.
+
+          ### Downloads
+          | Architecture | Standalone binary | Debian / Ubuntu \`.deb\` | Tarball (binary, README, licences) |
+          |---|---|---|---|
+          | **Linux \`amd64\` (x86_64)** | [\`anime-cam-linux-amd64\`](https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/anime-cam-linux-amd64) (\`${AMD64_BIN_SZ}\`) | [\`${AMD64_DEB}\`](https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/${AMD64_DEB}) (\`${AMD64_DEB_SZ}\`) | [\`anime-cam-linux-amd64.tar.gz\`](https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/anime-cam-linux-amd64.tar.gz) |
+          | **Linux \`arm64\` (aarch64)**, built and CPU-tested in CI only | [\`anime-cam-linux-arm64\`](https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/anime-cam-linux-arm64) (\`${ARM64_BIN_SZ}\`) | [\`${ARM64_DEB}\`](https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/${ARM64_DEB}) (\`${ARM64_DEB_SZ}\`) | [\`anime-cam-linux-arm64.tar.gz\`](https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/anime-cam-linux-arm64.tar.gz) |
+
+          ### Quick start
+          \`\`\`bash
+          curl -fLO https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/anime-cam-linux-amd64
+          chmod +x anime-cam-linux-amd64
+          ./anime-cam-linux-amd64
+          \`\`\`
+
+          Then in **OBS Studio**: Sources, \`+\`, Browser, URL \`http://127.0.0.1:8788/camera\`.
+
+          - \`--list-styles\` lists the styles (default \`artstyle\`); \`--style <name>\` picks one.
+          - \`--region eyes\` replaces only the eyes and keeps the rest of the camera picture.
+          - \`--image photo.jpg --out anime.jpg\` converts one picture without a camera.
+          - \`--loopback /dev/video10\` also feeds a \`v4l2loopback\` virtual camera for other apps.
+
+          ### Licences
+          The anime-cam code is MIT. The embedded DCT-Net style weights are Apache-2.0 and the \`paint\` weights MIT, but the embedded SCRFD face detector weights (InsightFace) are for **non-commercial research use only**, so these binaries are not cleared for commercial use. The optional \`ghibli\` style (AnimeGANv3, non-commercial) is not included in any download. Details are in \`THIRD-PARTY-NOTICES.txt\` inside the tarball and in the \`.deb\` copyright file.
+
+          ### Verify integrity and provenance
+          \`\`\`bash
+          sha256sum -c SHA256SUMS.txt --ignore-missing
+          gh attestation verify anime-cam-linux-amd64 --repo ${GITHUB_REPOSITORY}
+          \`\`\`
+          EOF
+
+      - name: Generate Sigstore SLSA build provenance attestations
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
+        with:
+          subject-path: |
+            release-assets/anime-cam-linux-*
+            release-assets/anime-cam_*.deb
+            release-assets/SHA256SUMS.txt
+
+      - name: Generate release notes and publish GitHub Release
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
+        with:
+          prerelease: ${{ steps.notes.outputs.prerelease == 'true' }}
+          generate_release_notes: true
+          body_path: release-body.md
+          files: |
+            release-assets/anime-cam-linux-*
+            release-assets/anime-cam_*.deb
+            release-assets/SHA256SUMS.txt
