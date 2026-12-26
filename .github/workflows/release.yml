@@ -64,6 +64,8 @@ jobs:
             libturbojpeg0-dev \
             ccache \
             dpkg-dev \
+            squashfs-tools \
+            curl \
             file \
             shellcheck \
             git \
@@ -144,6 +146,8 @@ jobs:
           TARGET_ARCH: ${{ matrix.arch }}
           # Built on Ubuntu 22.04: the binary must not need a newer glibc than its 2.35.
           GLIBC_CEILING: "2.35"
+          # A release without the AppImage is not a release: fail instead of skipping it.
+          ANIMECAM_REQUIRE_APPIMAGE: "1"
           REF_NAME: ${{ github.ref_name }}
           REF_TYPE: ${{ github.ref_type }}
           VERSION_OVERRIDE: ${{ inputs.version_override }}
@@ -160,6 +164,9 @@ jobs:
             fi
             export ANIMECAM_VERSION="${REF_NAME}"
           fi
+          # Commit time: stamps the files inside the AppImage and the .deb.
+          SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
+          export SOURCE_DATE_EPOCH
           bash ./scripts/package.sh
           ccache -s || true
 
@@ -287,6 +294,51 @@ jobs:
           check_image paint "style paint, faces 1, region face" --style paint
           check_image eyes "style 3d, faces 1, region eyes" --style 3d --region eyes
 
+          echo "--- Verify AppImage (unpacked run: no FUSE needed) ---"
+          APPIMAGE="${GITHUB_WORKSPACE}/dist/anime-cam-linux-${ARCH}.AppImage"
+          test -x "${APPIMAGE}"
+          file "${APPIMAGE}"
+          ls -lh "${APPIMAGE}"
+          case "${ARCH}" in
+            amd64) APPIMAGE_MACHINE="Advanced Micro Devices X86-64" ;;
+            arm64) APPIMAGE_MACHINE="AArch64" ;;
+            *) echo "ERROR: Unsupported ARCH '${ARCH}'" >&2; exit 1 ;;
+          esac
+          APPIMAGE_ELF_HEADER="$(LC_ALL=C readelf -h "${APPIMAGE}")"
+          grep -Eq "Machine:[[:space:]]+${APPIMAGE_MACHINE}\$" <<< "${APPIMAGE_ELF_HEADER}"
+          [[ "$(od -An -tx1 -j8 -N3 "${APPIMAGE}" | tr -d '[:space:]')" == "414902" ]]
+          "${APPIMAGE}" --appimage-version
+          APPIMAGE_TMP="${EMPTY_DIR}/appimage-tmp"
+          mkdir -p -- "${EMPTY_DIR}/appimage" "${APPIMAGE_TMP}"
+          APPIMAGE_VER="$(cd "${EMPTY_DIR}" && env -u DISPLAY -u WAYLAND_DISPLAY TMPDIR="${APPIMAGE_TMP}" "${APPIMAGE}" --appimage-extract-and-run --version)"
+          echo "${APPIMAGE_VER}"
+          [[ "${APPIMAGE_VER}" == "${VER_OUT}" ]]
+          # Arguments and the working directory must pass through: relative paths
+          # resolve against the caller's directory, not the unpacked AppDir.
+          cp -- "${GITHUB_WORKSPACE}/models/test.jpg" "${EMPTY_DIR}/appimage/in.jpg"
+          APPIMAGE_SUMMARY="$(cd "${EMPTY_DIR}/appimage" && env -u DISPLAY -u WAYLAND_DISPLAY TMPDIR="${APPIMAGE_TMP}" APPIMAGE_EXTRACT_AND_RUN=1 "${APPIMAGE}" --cpu --image in.jpg --out out.jpg 2>&1)"
+          printf '%s\n' "${APPIMAGE_SUMMARY}"
+          grep -Fq "style artstyle, faces 1, region face" <<< "${APPIMAGE_SUMMARY}"
+          grep -q 'JPEG image data' <<< "$(file -- "${EMPTY_DIR}/appimage/out.jpg")"
+          (( $(stat -c %s -- "${EMPTY_DIR}/appimage/out.jpg") >= 20000 ))
+          (cd "${EMPTY_DIR}/appimage" && "${APPIMAGE}" --appimage-extract > /dev/null)
+          APPDIR="${EMPTY_DIR}/appimage/squashfs-root"
+          [[ "$(readlink -- "${APPDIR}/AppRun")" == "usr/bin/anime-cam" ]]
+          cmp -- "${APPDIR}/usr/bin/anime-cam" "${BIN}"
+          for member in anime-cam.desktop anime-cam.png .DirIcon \
+                        usr/share/applications/anime-cam.desktop \
+                        usr/share/icons/hicolor/256x256/apps/anime-cam.png \
+                        usr/share/metainfo/io.github.w0rxbend.animecam.appdata.xml \
+                        usr/share/doc/anime-cam/LICENSE \
+                        usr/share/doc/anime-cam/THIRD-PARTY-NOTICES.txt; do
+            if [[ ! -s "${APPDIR}/${member}" ]]; then
+              echo "ERROR: AppImage is missing '${member}'" >&2
+              exit 1
+            fi
+          done
+          grep -Fxq 'Terminal=true' "${APPDIR}/anime-cam.desktop"
+          grep -Fq 'Not distributed: AnimeGANv3 Ghibli weights' "${APPDIR}/usr/share/doc/anime-cam/THIRD-PARTY-NOTICES.txt"
+
           echo "--- Verify .tar.gz and .deb packages ---"
           TAR_LIST="$(tar -tzf "${GITHUB_WORKSPACE}/dist/anime-cam-linux-${ARCH}.tar.gz")"
           printf '%s\n' "${TAR_LIST}"
@@ -319,6 +371,7 @@ jobs:
             echo "### Build Summary — \`linux-${ARCH}\`"
             echo "- **Version**: \`${VER_OUT}\`"
             echo "- **Binary Size**: \`$(du -h "${BIN}" | awk '{print $1}')\`"
+            echo "- **AppImage Size**: \`$(du -h "${APPIMAGE}" | awk '{print $1}')\`"
             echo "- **Archive Size**: \`$(du -h "${GITHUB_WORKSPACE}/dist/anime-cam-linux-${ARCH}.tar.gz" | awk '{print $1}')\`"
             echo "- **Debian Package**: \`$(basename "${DEB_FILE}")\` (\`$(du -h "${DEB_FILE}" | awk '{print $1}')\`)"
           } >> "${GITHUB_STEP_SUMMARY}"
@@ -354,6 +407,12 @@ jobs:
                 mkdir /tmp/x && tar -xzf "${bin}.tar.gz" -C /tmp/x
                 "/tmp/x/anime-cam-linux-${ARCH}/anime-cam" --version
                 test -s "/tmp/x/anime-cam-linux-${ARCH}/THIRD-PARTY-NOTICES.txt"
+                # Containers have no FUSE: the AppImage unpacks itself to /tmp and runs from there.
+                "${bin}.AppImage" --appimage-extract-and-run --version
+                APPIMAGE_EXTRACT_AND_RUN=1 "${bin}.AppImage" --list-styles | grep -E "^  artstyle .*\(default\)$"
+                mkdir /tmp/a && cp /test.jpg /tmp/a/in.jpg
+                (cd /tmp/a && "${bin}.AppImage" --appimage-extract-and-run --cpu --image in.jpg --out o.jpg)
+                is_jpeg /tmp/a/o.jpg
                 if command -v dpkg >/dev/null 2>&1; then
                   dpkg -i "/dist/${DEB_NAME}"
                   [ "$(command -v anime-cam)" = /usr/bin/anime-cam ]
@@ -373,6 +432,7 @@ jobs:
           path: |
             dist/anime-cam-linux-${{ matrix.arch }}
             dist/anime-cam-linux-${{ matrix.arch }}.tar.gz
+            dist/anime-cam-linux-${{ matrix.arch }}.AppImage
             dist/anime-cam_*_${{ matrix.arch }}.deb
             dist/SHA256SUMS-${{ matrix.arch }}.txt
           if-no-files-found: error
@@ -420,9 +480,11 @@ jobs:
           EXPECTED_FILES=(
             "anime-cam-linux-amd64"
             "anime-cam-linux-amd64.tar.gz"
+            "anime-cam-linux-amd64.AppImage"
             "anime-cam_${VERSION}_amd64.deb"
             "anime-cam-linux-arm64"
             "anime-cam-linux-arm64.tar.gz"
+            "anime-cam-linux-arm64.AppImage"
             "anime-cam_${VERSION}_arm64.deb"
           )
           for asset in "${EXPECTED_FILES[@]}"; do
@@ -465,12 +527,22 @@ jobs:
             exit 1
           fi
           VERSION="${TAG#v}"
-          AMD64_BIN_SZ="$(du -h release-assets/anime-cam-linux-amd64 | awk '{print $1}')"
-          ARM64_BIN_SZ="$(du -h release-assets/anime-cam-linux-arm64 | awk '{print $1}')"
+          asset_size() {
+            local du_out
+            du_out="$(du -h -- "release-assets/$1")"
+            awk '{ print $1 }' <<< "${du_out}"
+          }
+          BASE_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}"
+          AMD64_APPIMAGE_SZ="$(asset_size anime-cam-linux-amd64.AppImage)"
+          ARM64_APPIMAGE_SZ="$(asset_size anime-cam-linux-arm64.AppImage)"
+          AMD64_TAR_SZ="$(asset_size anime-cam-linux-amd64.tar.gz)"
+          ARM64_TAR_SZ="$(asset_size anime-cam-linux-arm64.tar.gz)"
+          AMD64_BIN_SZ="$(asset_size anime-cam-linux-amd64)"
+          ARM64_BIN_SZ="$(asset_size anime-cam-linux-arm64)"
           AMD64_DEB="anime-cam_${VERSION}_amd64.deb"
           ARM64_DEB="anime-cam_${VERSION}_arm64.deb"
-          AMD64_DEB_SZ="$(du -h "release-assets/${AMD64_DEB}" | awk '{print $1}')"
-          ARM64_DEB_SZ="$(du -h "release-assets/${ARM64_DEB}" | awk '{print $1}')"
+          AMD64_DEB_SZ="$(asset_size "${AMD64_DEB}")"
+          ARM64_DEB_SZ="$(asset_size "${ARM64_DEB}")"
 
           IS_PRERELEASE="false"
           if [[ "${TAG}" == *-* ]]; then
@@ -484,16 +556,27 @@ jobs:
           One self-contained executable: static **ncnn** (Vulkan GPU, automatic CPU fallback), static **libturbojpeg**, and the face detector and all eight built-in styles embedded in the binary. Built on **Ubuntu 22.04**, so it needs only \`glibc >= 2.35\` (Ubuntu 22.04+, Debian 12+, Fedora, Arch) and, for the GPU path, the Vulkan loader and driver the distribution already ships.
 
           ### Downloads
-          | Architecture | Standalone binary | Debian / Ubuntu \`.deb\` | Tarball (binary, README, licences) |
-          |---|---|---|---|
-          | **Linux \`amd64\` (x86_64)** | [\`anime-cam-linux-amd64\`](https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/anime-cam-linux-amd64) (\`${AMD64_BIN_SZ}\`) | [\`${AMD64_DEB}\`](https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/${AMD64_DEB}) (\`${AMD64_DEB_SZ}\`) | [\`anime-cam-linux-amd64.tar.gz\`](https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/anime-cam-linux-amd64.tar.gz) |
-          | **Linux \`arm64\` (aarch64)**, built and CPU-tested in CI only | [\`anime-cam-linux-arm64\`](https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/anime-cam-linux-arm64) (\`${ARM64_BIN_SZ}\`) | [\`${ARM64_DEB}\`](https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/${ARM64_DEB}) (\`${ARM64_DEB_SZ}\`) | [\`anime-cam-linux-arm64.tar.gz\`](https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/anime-cam-linux-arm64.tar.gz) |
+          | Architecture | AppImage | Tarball (binary, README, licences) | Debian / Ubuntu \`.deb\` | Standalone binary |
+          |---|---|---|---|---|
+          | **Linux \`amd64\` (x86_64)** | [\`anime-cam-linux-amd64.AppImage\`](${BASE_URL}/anime-cam-linux-amd64.AppImage) (\`${AMD64_APPIMAGE_SZ}\`) | [\`anime-cam-linux-amd64.tar.gz\`](${BASE_URL}/anime-cam-linux-amd64.tar.gz) (\`${AMD64_TAR_SZ}\`) | [\`${AMD64_DEB}\`](${BASE_URL}/${AMD64_DEB}) (\`${AMD64_DEB_SZ}\`) | [\`anime-cam-linux-amd64\`](${BASE_URL}/anime-cam-linux-amd64) (\`${AMD64_BIN_SZ}\`) |
+          | **Linux \`arm64\` (aarch64)**, built and CPU-tested in CI only | [\`anime-cam-linux-arm64.AppImage\`](${BASE_URL}/anime-cam-linux-arm64.AppImage) (\`${ARM64_APPIMAGE_SZ}\`) | [\`anime-cam-linux-arm64.tar.gz\`](${BASE_URL}/anime-cam-linux-arm64.tar.gz) (\`${ARM64_TAR_SZ}\`) | [\`${ARM64_DEB}\`](${BASE_URL}/${ARM64_DEB}) (\`${ARM64_DEB_SZ}\`) | [\`anime-cam-linux-arm64\`](${BASE_URL}/anime-cam-linux-arm64) (\`${ARM64_BIN_SZ}\`) |
+
+          All four hold the same executable; take whichever suits the system.
 
           ### Quick start
+          AppImage (any distribution; \`arm64\`: replace \`amd64\` in the names):
           \`\`\`bash
-          curl -fLO https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/anime-cam-linux-amd64
-          chmod +x anime-cam-linux-amd64
-          ./anime-cam-linux-amd64
+          curl -fLO ${BASE_URL}/anime-cam-linux-amd64.AppImage
+          chmod +x anime-cam-linux-amd64.AppImage
+          ./anime-cam-linux-amd64.AppImage
+          \`\`\`
+          An AppImage mounts itself with FUSE. Where FUSE is missing (containers, minimal installs) add \`--appimage-extract-and-run\` as the first argument, or take the tarball.
+
+          Tarball:
+          \`\`\`bash
+          curl -fLO ${BASE_URL}/anime-cam-linux-amd64.tar.gz
+          tar -xzf anime-cam-linux-amd64.tar.gz
+          ./anime-cam-linux-amd64/anime-cam
           \`\`\`
 
           Then in **OBS Studio**: Sources, \`+\`, Browser, URL \`http://127.0.0.1:8788/camera\`.
@@ -504,12 +587,12 @@ jobs:
           - \`--loopback /dev/video10\` also feeds a \`v4l2loopback\` virtual camera for other apps.
 
           ### Licences
-          The anime-cam code is MIT. The embedded DCT-Net style weights are Apache-2.0 and the \`paint\` weights MIT, but the embedded SCRFD face detector weights (InsightFace) are for **non-commercial research use only**, so these binaries are not cleared for commercial use. The optional \`ghibli\` style (AnimeGANv3, non-commercial) is not included in any download. Details are in \`THIRD-PARTY-NOTICES.txt\` inside the tarball and in the \`.deb\` copyright file.
+          The anime-cam code is MIT. The embedded DCT-Net style weights are Apache-2.0 and the \`paint\` weights MIT, but the embedded SCRFD face detector weights (InsightFace) are for **non-commercial research use only**, so these binaries are not cleared for commercial use. The optional \`ghibli\` style (AnimeGANv3, non-commercial) is not included in any download. Details are in \`THIRD-PARTY-NOTICES.txt\` inside the tarball and the AppImage (\`usr/share/doc/anime-cam/\`) and in the \`.deb\` copyright file.
 
           ### Verify integrity and provenance
           \`\`\`bash
           sha256sum -c SHA256SUMS.txt --ignore-missing
-          gh attestation verify anime-cam-linux-amd64 --repo ${GITHUB_REPOSITORY}
+          gh attestation verify anime-cam-linux-amd64.AppImage --repo ${GITHUB_REPOSITORY}
           \`\`\`
           EOF
 

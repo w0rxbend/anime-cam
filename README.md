@@ -37,23 +37,40 @@ with the same names is built too):
 
 | Asset | Use |
 |---|---|
-| `anime-cam-linux-amd64` | the bare executable; `chmod +x` and run it from anywhere |
-| `anime-cam-linux-amd64.tar.gz` | the same executable as `anime-cam`, plus `README.txt`, `LICENSE` and `THIRD-PARTY-NOTICES.txt` |
+| `anime-cam-linux-amd64.AppImage` | one file for any distro: `chmod +x` and run it |
+| `anime-cam-linux-amd64.tar.gz` | the executable as `anime-cam`, plus `README.txt`, `LICENSE` and `THIRD-PARTY-NOTICES.txt` |
 | `anime-cam_<version>_amd64.deb` | Debian / Ubuntu package; installs `/usr/bin/anime-cam`, depends only on `libc6 (>= 2.35)` |
+| `anime-cam-linux-amd64` | the bare executable; `chmod +x` and run it from anywhere |
 | `SHA256SUMS.txt` | checksums of all of the above |
 
+All four hold the same executable. Check a download with
+`sha256sum -c --ignore-missing SHA256SUMS.txt`, then use one of:
+
 ```bash
-# any distro
-sha256sum -c --ignore-missing SHA256SUMS.txt
+# AppImage, any distro
+chmod +x anime-cam-linux-amd64.AppImage
+./anime-cam-linux-amd64.AppImage --list-styles
+
+# tarball, any distro
 tar -xzf anime-cam-linux-amd64.tar.gz
 install -Dm755 anime-cam-linux-amd64/anime-cam ~/.local/bin/anime-cam
 
 # Debian / Ubuntu / Mint / Pop!_OS
 sudo apt install ./anime-cam_*_amd64.deb
+
+# bare executable
+install -Dm755 anime-cam-linux-amd64 ~/.local/bin/anime-cam
 ```
 
-Take either the bare executable or the tarball, not both into one directory: the tarball unpacks
-into a directory that is also called `anime-cam-linux-amd64` and would replace the executable.
+The AppImage takes the same options as `anime-cam` and can be renamed or moved (for example to
+`~/.local/bin/anime-cam`). It mounts itself with FUSE (`fusermount` or `fusermount3` on the
+`PATH`; no `libfuse` needed). Where FUSE is not available, such as in a container, put
+`--appimage-extract-and-run` first or set `APPIMAGE_EXTRACT_AND_RUN=1`: it then unpacks to
+`${TMPDIR:-/tmp}/appimage_extracted_<hash>` (about 60 MB, reused and left there) and runs from
+that directory. If neither works, take the tarball.
+
+Do not unpack the tarball next to the bare executable: it unpacks into a directory that is also
+called `anime-cam-linux-amd64` and would replace the executable.
 
 If the Releases page is empty, build from source ([below](#build-from-source)); the commands in
 this section then apply to `./build/anime-cam`.
@@ -253,8 +270,9 @@ submodule) unless `third_party/ncnn` already exists, and builds it statically, s
 takes a few minutes. No Vulkan SDK is needed to build; at run time a Vulkan driver (Mesa RADV /
 ANV, NVIDIA) is used when present, otherwise inference falls back to the CPU, which is much slower.
 
-`./scripts/package.sh` builds the stripped self-contained binary, a `.tar.gz` and a `.deb` into
-`dist/`. It requires a static `libturbojpeg.a` (shipped by `libturbojpeg0-dev` on Debian / Ubuntu,
+`./scripts/package.sh` builds the stripped self-contained binary, a `.tar.gz`, an AppImage (needs
+`mksquashfs` and downloads the pinned AppImage runtime; skipped with a warning without them) and a
+`.deb` into `dist/`. It requires a static `libturbojpeg.a` (shipped by `libturbojpeg0-dev` on Debian / Ubuntu,
 not by Arch's `libjpeg-turbo`; a normal build on Arch links `libturbojpeg.so` dynamically instead).
 The result needs at least the glibc of the machine it was built on, so release builds are made on
 Ubuntu 22.04 (glibc 2.35); `scripts/package.sh --help` shows how to do that in a container.

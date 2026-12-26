@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=anime-cam
+GenericName=Anime Webcam
+Comment=Real-time anime face stylizer webcam for OBS Studio
+Exec=anime-cam
+Icon=anime-cam
+Terminal=true
+Categories=AudioVideo;Video;
+Keywords=webcam;camera;anime;cartoon;obs;

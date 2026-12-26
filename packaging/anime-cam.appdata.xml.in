@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Template: scripts/package.sh replaces @VERSION@ and @DATE@. -->
+<component type="console-application">
+  <id>io.github.w0rxbend.animecam</id>
+  <name>anime-cam</name>
+  <summary>Real-time anime face stylizer webcam for OBS Studio</summary>
+  <metadata_license>MIT</metadata_license>
+  <project_license>MIT AND Apache-2.0 AND LicenseRef-proprietary=https://github.com/w0rxbend/anime-cam/blob/main/models/README.md</project_license>
+  <description>
+    <p>
+      anime-cam captures a V4L2 webcam, detects and aligns the face, redraws it and the
+      background as anime or cartoon art with DCT-Net on ncnn Vulkan (automatic CPU
+      fallback), and serves the result as a local MJPEG OBS Browser Source and
+      optionally a v4l2loopback virtual camera.
+    </p>
+    <p>
+      It is one self-contained command-line executable: the face detector and the
+      built-in styles are embedded. The embedded SCRFD face detector weights are for
+      non-commercial research use only.
+    </p>
+  </description>
+  <launchable type="desktop-id">anime-cam.desktop</launchable>
+  <url type="homepage">https://github.com/w0rxbend/anime-cam</url>
+  <url type="bugtracker">https://github.com/w0rxbend/anime-cam/issues</url>
+  <developer id="io.github.w0rxbend">
+    <name>anime-cam contributors</name>
+  </developer>
+  <provides>
+    <binary>anime-cam</binary>
+  </provides>
+  <content_rating type="oars-1.1"/>
+  <releases>
+    <release version="@VERSION@" date="@DATE@"/>
+  </releases>
+</component>

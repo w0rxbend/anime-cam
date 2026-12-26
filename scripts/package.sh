@@ -15,6 +15,13 @@ Environment variables:
   DIST_DIR          Output directory for release artifacts (default: <repo>/dist)
   GLIBC_CEILING     Fail if the binary needs a newer glibc than this (e.g. 2.35);
                     unset: no ceiling, the .deb simply depends on what was found
+  APPIMAGE_RUNTIME  Path of a type-2 AppImage runtime for the target architecture,
+                    used instead of downloading the pinned one (offline builds)
+  ANIMECAM_REQUIRE_APPIMAGE
+                    1: fail when the AppImage cannot be built (set in CI);
+                    otherwise a missing mksquashfs, curl or network only skips it
+  SOURCE_DATE_EPOCH Timestamp for the files inside the AppImage and for its
+                    AppStream release date (default: now)
 
 ncnn is taken from third_party/ncnn when present; otherwise CMake fetches the
 pinned commit (ANIMECAM_NCNN_COMMIT in CMakeLists.txt) with its glslang submodule.
@@ -22,8 +29,8 @@ pinned commit (ANIMECAM_NCNN_COMMIT in CMakeLists.txt) with its glslang submodul
 The binary runs on any distribution whose glibc is at least the build host's,
 so releases are built on Ubuntu 22.04 (glibc 2.35). To do that from a newer
 host, use a container that has build-essential cmake ninja-build git pkg-config
-libturbojpeg0-dev dpkg-dev file, with the source mounted read-only and the
-host uid so that nothing is written as root:
+libturbojpeg0-dev dpkg-dev file squashfs-tools curl ca-certificates, with the
+source mounted read-only and the host uid so that nothing is written as root:
 
   docker run --rm --user "$(id -u):$(id -g)" -e HOME=/work \
       -e BUILD_DIR=/work/build -e DIST_DIR=/work/dist -e GLIBC_CEILING=2.35 \
@@ -93,16 +100,24 @@ case "${ARCH}" in
     amd64)
         EXPECTED_ELF_MACHINE="Advanced Micro Devices X86-64"
         EXPECTED_DYNAMIC_LOADER="ld-linux-x86-64.so.2"
+        APPIMAGE_ARCH="x86_64"
+        APPIMAGE_RUNTIME_SHA256="2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d"
         ;;
     arm64)
         EXPECTED_ELF_MACHINE="AArch64"
         EXPECTED_DYNAMIC_LOADER="ld-linux-aarch64.so.1"
+        APPIMAGE_ARCH="aarch64"
+        APPIMAGE_RUNTIME_SHA256="00cbdfcf917cc6c0ff6d3347d59e0ca1f7f45a6df1a428a0d6d8a78664d87444"
         ;;
     *)
         echo "ERROR: Unsupported architecture '${ARCH}' (expected amd64 or arm64)" >&2
         exit 1
         ;;
 esac
+# Static type-2 runtime (no libfuse needed on the target), pinned to a versioned
+# release of https://github.com/AppImage/type2-runtime by SHA-256.
+APPIMAGE_RUNTIME_RELEASE="20251108"
+APPIMAGE_RUNTIME_URL="https://github.com/AppImage/type2-runtime/releases/download/${APPIMAGE_RUNTIME_RELEASE}/runtime-${APPIMAGE_ARCH}"
 
 if [[ -n "${ANIMECAM_VERSION:-}" ]]; then
     VERSION="${ANIMECAM_VERSION}"
@@ -121,6 +136,7 @@ STANDALONE_BIN="${DIST_DIR}/${PKG_BASE}"
 STAGE_DIR=""
 DEB_ROOT=""
 ARCHIVE="${DIST_DIR}/${PKG_BASE}.tar.gz"
+APPIMAGE_FILE="${DIST_DIR}/${PKG_BASE}.AppImage"
 DEB_PKG="${DIST_DIR}/anime-cam_${VERSION}_${ARCH}.deb"
 CHECKSUMS_FILE="${DIST_DIR}/SHA256SUMS-${ARCH}.txt"
 
@@ -156,7 +172,7 @@ cmake --build "${BUILD_DIR}" -j"${JOBS}"
 ctest --test-dir "${BUILD_DIR}" --output-on-failure --no-tests=error
 
 mkdir -p -- "${DIST_DIR}"
-rm -rf -- "${STANDALONE_BIN}" "${ARCHIVE}" "${CHECKSUMS_FILE}"
+rm -rf -- "${STANDALONE_BIN}" "${ARCHIVE}" "${APPIMAGE_FILE}" "${CHECKSUMS_FILE}"
 shopt -s nullglob
 OLD_DEBS=("${DIST_DIR}/anime-cam_"*"_${ARCH}.deb")
 shopt -u nullglob
@@ -415,10 +431,167 @@ EOF
 chmod 0644 -- "${STAGE_DIR}/${PKG_BASE}/README.txt"
 
 tar --owner=0 --group=0 --numeric-owner --force-local -C "${STAGE_DIR}" -czf "${ARCHIVE}" -- "${PKG_BASE}"
+
+# 5. AppImage (type 2): a squashfs image of an AppDir appended to the static
+#    runtime. Built with mksquashfs alone, so no FUSE is needed at build time.
+appimage_unavailable() {
+    if [[ "${ANIMECAM_REQUIRE_APPIMAGE:-}" == "1" ]]; then
+        echo "ERROR: $1 (ANIMECAM_REQUIRE_APPIMAGE=1)" >&2
+        exit 1
+    fi
+    echo "WARNING: $1; skipping the AppImage" >&2
+}
+
+fetch_appimage_runtime() {
+    local out="$1"
+    command -v curl >/dev/null 2>&1 || return 1
+    curl -fsSL --proto '=https' --tlsv1.2 --retry 3 --connect-timeout 20 --max-time 300 \
+        -o "${out}" -- "${APPIMAGE_RUNTIME_URL}" || return 1
+}
+
+build_appimage() {
+    local runtime="${STAGE_DIR}/runtime-${APPIMAGE_ARCH}"
+    local appdir="${STAGE_DIR}/AppDir"
+    local squashfs="${STAGE_DIR}/${PKG_BASE}.squashfs"
+    local name runtime_sum runtime_header runtime_machine runtime_magic runtime_size
+    local mksquashfs_help comp release_date offset appimage_ver
+    local -a comp_args
+
+    for name in anime-cam.desktop anime-cam.png anime-cam.svg anime-cam.appdata.xml.in; do
+        if [[ ! -s "${ROOT_DIR}/packaging/${name}" ]]; then
+            echo "ERROR: packaging/${name} is missing; cannot build the AppImage" >&2
+            exit 1
+        fi
+    done
+    if [[ -n "${SOURCE_DATE_EPOCH:-}" && ! "${SOURCE_DATE_EPOCH}" =~ ^[0-9]+$ ]]; then
+        echo "ERROR: Invalid SOURCE_DATE_EPOCH '${SOURCE_DATE_EPOCH}' (expected seconds since the epoch)" >&2
+        exit 1
+    fi
+    if ! command -v mksquashfs >/dev/null 2>&1; then
+        appimage_unavailable "mksquashfs (squashfs-tools) is not installed"
+        return 0
+    fi
+
+    echo "==> Building AppImage (${APPIMAGE_ARCH})"
+    if [[ -n "${APPIMAGE_RUNTIME:-}" ]]; then
+        if [[ ! -f "${APPIMAGE_RUNTIME}" ]]; then
+            echo "ERROR: APPIMAGE_RUNTIME='${APPIMAGE_RUNTIME}' is not a file" >&2
+            exit 1
+        fi
+        cp -- "${APPIMAGE_RUNTIME}" "${runtime}"
+        runtime_sum="$(sha256sum -- "${runtime}")"
+        runtime_sum="${runtime_sum%% *}"
+        echo "AppImage runtime: ${APPIMAGE_RUNTIME} (APPIMAGE_RUNTIME), sha256 ${runtime_sum}"
+        if [[ "${runtime_sum}" != "${APPIMAGE_RUNTIME_SHA256}" ]]; then
+            echo "NOTE: this is not the pinned runtime ${APPIMAGE_RUNTIME_RELEASE} (sha256 ${APPIMAGE_RUNTIME_SHA256})"
+        fi
+    else
+        if ! fetch_appimage_runtime "${runtime}"; then
+            appimage_unavailable "could not download ${APPIMAGE_RUNTIME_URL} (curl missing or no network; set APPIMAGE_RUNTIME=/path/to/runtime-${APPIMAGE_ARCH} to build offline)"
+            return 0
+        fi
+        runtime_sum="$(sha256sum -- "${runtime}")"
+        runtime_sum="${runtime_sum%% *}"
+        echo "AppImage runtime: ${APPIMAGE_RUNTIME_URL}, sha256 ${runtime_sum}"
+        if [[ "${runtime_sum}" != "${APPIMAGE_RUNTIME_SHA256}" ]]; then
+            echo "ERROR: Downloaded AppImage runtime does not match the pinned sha256 ${APPIMAGE_RUNTIME_SHA256}" >&2
+            exit 1
+        fi
+    fi
+    runtime_header="$(LC_ALL=C readelf -h -- "${runtime}")"
+    runtime_machine="$(awk '/^[[:space:]]*Machine:/ { sub(/^[[:space:]]*Machine:[[:space:]]*/, ""); sub(/[[:space:]]+$/, ""); print; exit }' <<< "${runtime_header}")"
+    if [[ "${runtime_machine}" != "${EXPECTED_ELF_MACHINE}" ]]; then
+        echo "ERROR: AppImage runtime is for '${runtime_machine}', expected '${EXPECTED_ELF_MACHINE}' for ARCH=${ARCH}" >&2
+        exit 1
+    fi
+    # Bytes 8..10 of a type-2 AppImage are 'A' 'I' 0x02.
+    runtime_magic="$(od -An -tx1 -j8 -N3 -- "${runtime}")"
+    if [[ "${runtime_magic//[[:space:]]/}" != "414902" ]]; then
+        echo "ERROR: AppImage runtime lacks the type-2 magic bytes (got '${runtime_magic}')" >&2
+        exit 1
+    fi
+
+    # AppDir: AppRun is a symlink, so arguments and the working directory reach
+    # the binary untouched (relative paths stay relative to the caller).
+    install -d -m 0755 -- \
+        "${appdir}" \
+        "${appdir}/usr" \
+        "${appdir}/usr/bin" \
+        "${appdir}/usr/share" \
+        "${appdir}/usr/share/applications" \
+        "${appdir}/usr/share/doc" \
+        "${appdir}/usr/share/doc/anime-cam" \
+        "${appdir}/usr/share/icons" \
+        "${appdir}/usr/share/icons/hicolor" \
+        "${appdir}/usr/share/icons/hicolor/256x256" \
+        "${appdir}/usr/share/icons/hicolor/256x256/apps" \
+        "${appdir}/usr/share/icons/hicolor/scalable" \
+        "${appdir}/usr/share/icons/hicolor/scalable/apps" \
+        "${appdir}/usr/share/metainfo"
+    install -m 0755 -- "${STANDALONE_BIN}" "${appdir}/usr/bin/anime-cam"
+    ln -s -- usr/bin/anime-cam "${appdir}/AppRun"
+
+    install -m 0644 -- "${ROOT_DIR}/packaging/anime-cam.desktop" "${appdir}/anime-cam.desktop"
+    printf 'X-AppImage-Version=%s\n' "${VERSION}" >> "${appdir}/anime-cam.desktop"
+    install -m 0644 -- "${appdir}/anime-cam.desktop" "${appdir}/usr/share/applications/anime-cam.desktop"
+
+    install -m 0644 -- "${ROOT_DIR}/packaging/anime-cam.png" "${appdir}/anime-cam.png"
+    ln -s -- anime-cam.png "${appdir}/.DirIcon"
+    install -m 0644 -- "${ROOT_DIR}/packaging/anime-cam.png" "${appdir}/usr/share/icons/hicolor/256x256/apps/anime-cam.png"
+    install -m 0644 -- "${ROOT_DIR}/packaging/anime-cam.svg" "${appdir}/usr/share/icons/hicolor/scalable/apps/anime-cam.svg"
+
+    if [[ -n "${SOURCE_DATE_EPOCH:-}" ]]; then
+        release_date="$(date -u -d "@${SOURCE_DATE_EPOCH}" +%Y-%m-%d)"
+    else
+        release_date="$(date -u +%Y-%m-%d)"
+    fi
+    sed -e "s/@VERSION@/${VERSION}/g" -e "s/@DATE@/${release_date}/g" \
+        -- "${ROOT_DIR}/packaging/anime-cam.appdata.xml.in" \
+        > "${appdir}/usr/share/metainfo/io.github.w0rxbend.animecam.appdata.xml"
+    chmod 0644 -- "${appdir}/usr/share/metainfo/io.github.w0rxbend.animecam.appdata.xml"
+
+    if [[ -f "${STAGE_DIR}/${PKG_BASE}/LICENSE" ]]; then
+        install -m 0644 -- "${STAGE_DIR}/${PKG_BASE}/LICENSE" "${appdir}/usr/share/doc/anime-cam/LICENSE"
+    fi
+    install -m 0644 -- "${STAGE_DIR}/${PKG_BASE}/THIRD-PARTY-NOTICES.txt" "${appdir}/usr/share/doc/anime-cam/THIRD-PARTY-NOTICES.txt"
+
+    # The static runtime reads zstd and gzip images only. mksquashfs sorts the
+    # entries and, when SOURCE_DATE_EPOCH is set, stamps every file with it.
+    mksquashfs_help="$(mksquashfs -help 2>&1 || true)"
+    if grep -Eq '^[[:space:]]*zstd' <<< "${mksquashfs_help}"; then
+        comp="zstd"
+        comp_args=(-comp zstd -Xcompression-level 19)
+    else
+        comp="gzip"
+        comp_args=(-comp gzip)
+    fi
+    mksquashfs "${appdir}" "${squashfs}" -noappend -all-root -no-xattrs -no-progress \
+        "${comp_args[@]}" > /dev/null
+
+    cat -- "${runtime}" "${squashfs}" > "${APPIMAGE_FILE}"
+    chmod 0755 -- "${APPIMAGE_FILE}"
+    rm -f -- "${squashfs}"
+
+    # The runtime must find the image right behind itself, and the packed binary
+    # must start (unpacked to a temporary directory: no FUSE needed).
+    runtime_size="$(stat -c %s -- "${runtime}")"
+    offset="$("${APPIMAGE_FILE}" --appimage-offset)"
+    if [[ "${offset}" != "${runtime_size}" ]]; then
+        echo "ERROR: AppImage reports its image at offset '${offset}', expected ${runtime_size}" >&2
+        exit 1
+    fi
+    appimage_ver="$(TMPDIR="${STAGE_DIR}" "${APPIMAGE_FILE}" --appimage-extract-and-run --version)"
+    if [[ "${appimage_ver}" != "${VER_OUT}" ]]; then
+        echo "ERROR: AppImage --version printed '${appimage_ver}', expected '${VER_OUT}'" >&2
+        exit 1
+    fi
+    echo "==> AppImage built and verified: ${APPIMAGE_FILE} (squashfs ${comp}, runtime ${runtime_sum})"
+}
+build_appimage
 rm -rf -- "${STAGE_DIR}"
 STAGE_DIR=""
 
-# 5. Debian / Ubuntu .deb package (when dpkg-deb is available)
+# 6. Debian / Ubuntu .deb package (when dpkg-deb is available)
 if command -v dpkg-deb >/dev/null 2>&1; then
     DEB_ROOT="$(mktemp -d -- "${DIST_DIR}/deb-stage-${ARCH}.XXXXXX")"
     DEB_PKG_ROOT="${DEB_ROOT}/pkg"
@@ -478,10 +651,13 @@ EOF
     DEB_ROOT=""
 fi
 
-# 6. Per-architecture SHA-256 checksums
+# 7. Per-architecture SHA-256 checksums
 (
     cd -- "${DIST_DIR}"
     FILES=("${PKG_BASE}" "${PKG_BASE}.tar.gz")
+    if [[ -f "${PKG_BASE}.AppImage" ]]; then
+        FILES+=("${PKG_BASE}.AppImage")
+    fi
     DEB_BASENAME="$(basename -- "${DEB_PKG}")"
     if [[ -f "${DEB_BASENAME}" ]]; then
         FILES+=("${DEB_BASENAME}")

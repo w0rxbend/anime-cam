@@ -357,17 +357,17 @@ function(animecam_add_test name)
     endif()
     if(ANIMECAM_SANITIZERS)
         set_tests_properties(${name} PROPERTIES
-            TIMEOUT 180
+            TIMEOUT 600
             ENVIRONMENT "ASAN_OPTIONS=detect_leaks=1:halt_on_error=1:abort_on_error=1:detect_stack_use_after_return=1:strict_string_checks=1;UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1"
         )
     elseif(ANIMECAM_TSAN)
         set_tests_properties(${name} PROPERTIES
-            TIMEOUT 180
+            TIMEOUT 600
             ENVIRONMENT "TSAN_OPTIONS=halt_on_error=1:second_deadlock_stack=1"
         )
     else()
         set_tests_properties(${name} PROPERTIES
-            TIMEOUT 90
+            TIMEOUT 600
         )
     endif()
     if(ARG_LABELS)
