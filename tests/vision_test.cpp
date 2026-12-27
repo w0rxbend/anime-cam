@@ -1,3 +1,4 @@
+#include "test_helpers.hpp"
 #include "test_macros.hpp"
 #include "capture/jpeg_file.hpp"
 #include "vision/face_detector.hpp"
@@ -19,15 +20,7 @@
 
 namespace {
 
-bool read_file_bytes(const std::filesystem::path& path, std::vector<unsigned char>& out) {
-    std::ifstream ifs(path, std::ios::binary | std::ios::ate);
-    if (!ifs.is_open()) return false;
-    const auto sz = ifs.tellg();
-    if (sz <= 0) return false;
-    out.resize(static_cast<size_t>(sz));
-    ifs.seekg(0, std::ios::beg);
-    return static_cast<bool>(ifs.read(reinterpret_cast<char*>(out.data()), sz));
-}
+using test_helpers::read_file_bytes;
 
 bool read_file_text(const std::filesystem::path& path, std::string& out) {
     std::ifstream ifs(path, std::ios::binary);
@@ -566,11 +559,11 @@ int main() {
                   << models_dir.string() << "\n";
     }
 
-    // 5. Stylizer on the DCT-Net anime head model with a 288x288 face crop
-    const auto dct_param = models_dir / "dctnet_anime_h.ncnn.param";
-    const auto dct_bin = models_dir / "dctnet_anime_h.ncnn.bin";
+    // 5. Stylizer on the DCT-Net handdrawn head model with a 288x288 face crop
+    const auto dct_param = models_dir / "dctnet_handdrawn_h.ncnn.param";
+    const auto dct_bin = models_dir / "dctnet_handdrawn_h.ncnn.bin";
     if (!std::filesystem::exists(dct_param) || !std::filesystem::exists(dct_bin)) {
-        std::cout << "SKIP stylizer sections: dctnet_anime_h.ncnn.{param,bin} not found in "
+        std::cout << "SKIP stylizer sections: dctnet_handdrawn_h.ncnn.{param,bin} not found in "
                   << models_dir.string() << "\n";
         std::cout << "vision_test OK\n";
         return 0;
@@ -602,8 +595,8 @@ int main() {
     Stylizer cpu_st;
     CHECK(cpu_st.load(dct_param.string(), dct_bin.string(), StylizerSpec::dctnet(), cpu_opts, err));
     CHECK(cpu_st.is_loaded() && !cpu_st.uses_vulkan() && !cpu_st.uses_fp16());
-    CHECK(cpu_st.model_name() == "dctnet_anime_h" && cpu_st.size_multiple() == 4);
-    CHECK(cpu_st.backend_label() == "dctnet_anime_h (ncnn CPU 4T)");
+    CHECK(cpu_st.model_name() == "dctnet_handdrawn_h" && cpu_st.size_multiple() == 4);
+    CHECK(cpu_st.backend_label() == "dctnet_handdrawn_h (ncnn CPU 4T)");
 
     // Size / argument validation on a loaded stylizer leaves the output untouched
     {
@@ -683,12 +676,12 @@ int main() {
         std::vector<unsigned char> bin_bytes;
         CHECK(read_file_text(dct_param, param_txt));
         CHECK(read_file_bytes(dct_bin, bin_bytes));
-        const EmbeddedModelData model{"dctnet_anime_h",
+        const EmbeddedModelData model{"dctnet_handdrawn_h",
                                       reinterpret_cast<const unsigned char*>(param_txt.data()), param_txt.size(),
                                       bin_bytes.data(), bin_bytes.size()};
         Stylizer mem_st;
         CHECK(mem_st.load_from_memory(model, StylizerSpec::dctnet(), cpu_opts, err));
-        CHECK(mem_st.model_name() == "dctnet_anime_h");
+        CHECK(mem_st.model_name() == "dctnet_handdrawn_h");
         std::vector<uint8_t> mem_out;
         CHECK(mem_st.stylize(crop.data(), kCrop, kCrop, mem_out, err));
         CHECK(mem_out == cpu_out);
@@ -700,7 +693,7 @@ int main() {
         CHECK(!mem_st.is_loaded() && err.find("inference probe failed") != std::string::npos);
 
         // Truncated weights are rejected
-        const EmbeddedModelData truncated{"dctnet_anime_h",
+        const EmbeddedModelData truncated{"dctnet_handdrawn_h",
                                           reinterpret_cast<const unsigned char*>(param_txt.data()),
                                           param_txt.size(), bin_bytes.data(), 64};
         CHECK(!mem_st.load_from_memory(truncated, StylizerSpec::dctnet(), cpu_opts, err));

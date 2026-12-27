@@ -8,5 +8,3 @@ __pycache__/
 *.png
 !models/test.jpg
 !packaging/anime-cam.png
-# Optional external style weights (non-commercial licence): never commit them.
-models/agv3_*

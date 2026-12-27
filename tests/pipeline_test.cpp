@@ -15,6 +15,7 @@
 #include <filesystem>
 #include <functional>
 #include <iostream>
+#include <limits>
 #include <string>
 #include <thread>
 #include <unistd.h>
@@ -111,7 +112,7 @@ Result run(FrameProcessor& p, const FrameRGB& frame, int64_t t_ms, const RenderS
     return r;
 }
 
-void load(FrameProcessor& p, const FrameRGB& frame, const char* style = "anime") {
+void load(FrameProcessor& p, const FrameRGB& frame, const char* style = "handdrawn") {
     std::string err;
     const StyleInfo* info = find_style(style);
     CHECK(info != nullptr);
@@ -171,20 +172,26 @@ void test_live_idle_flag(const ModelStore& store) {
     }
 }
 
+// A models directory that only holds the detector and the handdrawn style.
+void link_partial_models(const fs::path& dir) {
+    fs::create_directories(dir);
+    for (const char* name : {"scrfd_2.5g_kps.ncnn.param", "scrfd_2.5g_kps.ncnn.bin",
+                             "dctnet_handdrawn_h.ncnn.param", "dctnet_handdrawn_h.ncnn.bin",
+                             "dctnet_handdrawn_bg.ncnn.param", "dctnet_handdrawn_bg.ncnn.bin",
+                             "dctnet_alpha_288.gray"}) {
+        fs::create_symlink(fs::path(ANIMECAM_MODELS_DIR) / name, dir / name);
+    }
+}
+
 // --- A style whose model is missing is loaded (and reported) once, not again
 // on every frame that still asks for it.
 void test_failed_style_load_is_not_retried(const fs::path& tmp, const FrameRGB& frame) {
     const fs::path dir = tmp / "partial-models";
-    fs::create_directories(dir);
-    for (const char* name : {"scrfd_2.5g_kps.ncnn.param", "scrfd_2.5g_kps.ncnn.bin", "dctnet_anime_h.ncnn.param",
-                             "dctnet_anime_h.ncnn.bin", "dctnet_anime_bg.ncnn.param", "dctnet_anime_bg.ncnn.bin",
-                             "dctnet_alpha_288.gray"}) {
-        fs::create_symlink(fs::path(ANIMECAM_MODELS_DIR) / name, dir / name);
-    }
+    link_partial_models(dir);
     const ModelStore store(dir.string(), nullptr);
     FrameProcessor p(store, cpu_options());
     load(p, frame);
-    const StyleInfo* anime = find_style("anime");
+    const StyleInfo* handdrawn = find_style("handdrawn");
     const StyleInfo* missing = find_style("3d");
     CHECK(missing != nullptr && !store.available(missing->head_model));
 
@@ -198,7 +205,7 @@ void test_failed_style_load_is_not_retried(const fs::path& tmp, const FrameRGB& 
     for (int frames_after_error = 0; frames_after_error < 4 && Clock::now() < deadline;) {
         const Result r = run(p, frame, t += 33, settings);
         CHECK(r.stats.stylized);
-        CHECK(p.active_style() == anime);
+        CHECK(p.active_style() == handdrawn);
         std::string name;
         std::string err;
         if (p.take_style_error(name, err)) {
@@ -215,7 +222,7 @@ void test_failed_style_load_is_not_retried(const fs::path& tmp, const FrameRGB& 
     CHECK(!p.style_loading());
 
     // Asking for something else and then for the style again is a new request.
-    settings.style = anime;
+    settings.style = handdrawn;
     run(p, frame, t += 33, settings);
     CHECK(!p.style_loading());
     settings.style = missing;
@@ -230,11 +237,11 @@ void test_failed_style_load_is_not_retried(const fs::path& tmp, const FrameRGB& 
     CHECK(p.take_style_error(name, err) && name == "3d");
 }
 
-// --- anime -> 3d -> anime before 3d finished loading: 3d is never shown.
+// --- handdrawn -> 3d -> handdrawn before 3d finished loading: 3d is never shown.
 void test_superseded_style_load_is_dropped(const ModelStore& store, const FrameRGB& frame) {
     FrameProcessor p(store, cpu_options());
     load(p, frame);
-    const StyleInfo* anime = find_style("anime");
+    const StyleInfo* handdrawn = find_style("handdrawn");
     const StyleInfo* other = find_style("3d");
     CHECK(other != nullptr);
 
@@ -243,16 +250,16 @@ void test_superseded_style_load_is_dropped(const ModelStore& store, const FrameR
     int64_t t = 0;
     run(p, frame, t += 33, settings);
     CHECK(p.style_loading());
-    CHECK(p.active_style() == anime);
+    CHECK(p.active_style() == handdrawn);
 
-    settings.style = anime; // changed my mind
+    settings.style = handdrawn; // changed my mind
     const auto deadline = Clock::now() + std::chrono::seconds(60);
     while (p.style_loading() && Clock::now() < deadline) {
         sleep_ms(10);
         run(p, frame, t += 33, settings);
-        CHECK(p.active_style() == anime);
+        CHECK(p.active_style() == handdrawn);
     }
-    CHECK(!p.style_loading()); // and no reload of anime was started either
+    CHECK(!p.style_loading()); // and no reload of handdrawn was started either
     std::string name;
     std::string err;
     CHECK(!p.take_style_error(name, err));
@@ -267,7 +274,7 @@ void test_superseded_style_load_is_dropped(const ModelStore& store, const FrameR
     while (p.active_style() != third && Clock::now() < deadline) {
         sleep_ms(10);
         run(p, frame, t += 33, settings);
-        CHECK(p.active_style() == anime || p.active_style() == third);
+        CHECK(p.active_style() == handdrawn || p.active_style() == third);
     }
     CHECK(p.active_style() == third);
     CHECK(!p.style_loading());
@@ -400,7 +407,7 @@ void test_inference_failure_recovery(const ModelStore& store, const FrameRGB& fr
     }
     CHECK(p.backend_label().find("inference failing") != std::string::npos);
     CHECK(p.backend_epoch() != epoch0);
-    CHECK(p.take_recovery_notice().find("reloading style 'anime'") != std::string::npos);
+    CHECK(p.take_recovery_notice().find("reloading style 'handdrawn'") != std::string::npos);
     CHECK(p.style_loading());
 
     // Still failing after the reload: on the CPU there is nothing else to try,
@@ -428,7 +435,7 @@ void test_inference_failure_recovery(const ModelStore& store, const FrameRGB& fr
     CHECK(good.stats.stylized && good.stats.faces == 1 && good.stats.background_stylized);
     CHECK(p.backend_label() == clean_label);
     CHECK(p.backend_epoch() != epoch1);
-    CHECK(p.active_style() == find_style("anime"));
+    CHECK(p.active_style() == find_style("handdrawn"));
 }
 
 } // namespace
@@ -498,7 +505,7 @@ Box changed_box(const FrameRGB& a, const FrameRGB& b, int threshold) {
 void test_eyes_only_region(const ModelStore& store, const FrameRGB& frame) {
     RenderSettings eyes;
     eyes.eyes_only = true;
-    for (const char* style : {"anime", "paint"}) {
+    for (const char* style : {"handdrawn", "paint"}) {
         FrameProcessor p(store, cpu_options());
         load(p, frame, style);
         const Result face = run(p, frame, 1000, RenderSettings{});
@@ -507,7 +514,7 @@ void test_eyes_only_region(const ModelStore& store, const FrameRGB& frame) {
 
         const Result got = run(p, frame, 1033, eyes);
         CHECK(got.stats.stylized && got.stats.faces == 1);
-        CHECK(got.stats.eyes_only && !got.stats.full_frame);
+        CHECK(got.stats.eyes_only);
         CHECK(!got.stats.background_stylized);
         CHECK(got.stats.bg_ms == 0.0);
         CHECK(got.stats.head_ms > 0.0);
@@ -526,7 +533,7 @@ void test_eyes_only_region(const ModelStore& store, const FrameRGB& frame) {
         CHECK(bw > bh * 3 / 2);
         // The face lives in the left 640 columns (make_face_frame).
         CHECK(box.x0 > 150 && box.x1 < 520 && box.y0 > 60 && box.y1 < 330);
-        if (std::string(style) == "anime") {
+        if (std::string(style) == "handdrawn") {
             CHECK(box.x0 >= face_box.x0 && box.x1 <= face_box.x1 && box.y0 >= face_box.y0 && box.y1 <= face_box.y1);
         }
         const RegionDiff d = region_diff(got.out, frame, box.x0, box.y0, box.x1, box.y1);
@@ -593,30 +600,30 @@ void test_eyes_only_region(const ModelStore& store, const FrameRGB& frame) {
         opt.one_shot = true;
         FrameProcessor p(store, opt);
         std::string err;
-        CHECK(p.load(*find_style("anime"), false, frame.width, frame.height, err));
+        CHECK(p.load(*find_style("handdrawn"), false, frame.width, frame.height, err));
         const Result r = run(p, frame, 0, eyes);
         CHECK(r.stats.faces == 1 && r.stats.eyes_only && !r.stats.background_stylized);
         CHECK(p.stylizer_label().find(" + ") == std::string::npos);
     }
 }
 
-// --- The optional external full-frame style on a machine that does not have it.
-void test_external_style_missing(const FrameRGB& frame) {
-    const ModelStore store(ANIMECAM_MODELS_DIR, std::vector<std::string>{});
-    const StyleInfo* ghibli = find_style("ghibli");
-    CHECK(ghibli != nullptr);
-    CHECK(!store.style_available(*ghibli));
-    CHECK(store.style_available(*find_style("anime")));
-    CHECK(store.style_available(*find_style("paint")));
-    const std::string why = store.style_missing_error(*ghibli);
-    CHECK(why.find("style 'ghibli' needs an external model that is not installed") == 0);
-    CHECK(why.find("run tools/convert/fetch_ghibli.sh") != std::string::npos);
-    CHECK(why.find("agv3_ghibli_c1.ncnn.param/.bin") != std::string::npos);
+// --- A style that cannot be switched to: its model files are missing from
+// --models-dir, or it is not a style at all.
+void test_unavailable_style_requests(const fs::path& tmp, const FrameRGB& frame) {
+    const fs::path dir = tmp / "models-no-3d";
+    link_partial_models(dir);
+    const ModelStore store(dir.string(), nullptr);
+    const StyleInfo* missing = find_style("3d");
+    CHECK(missing != nullptr);
+    CHECK(!store.style_available(*missing));
+    CHECK(store.style_available(*find_style("handdrawn")));
+    const std::string why = store.style_missing_error(*missing);
+    CHECK(why.find("style '3d': model 'dctnet_3d_h' not found: expected " + dir.string() + "/dctnet_3d_h") == 0);
 
     {
         FrameProcessor p(store, cpu_options());
         std::string err;
-        CHECK(!p.load(*ghibli, true, frame.width, frame.height, err));
+        CHECK(!p.load(*missing, true, frame.width, frame.height, err));
         CHECK(err == why);
         CHECK(p.active_style() == nullptr);
     }
@@ -625,20 +632,33 @@ void test_external_style_missing(const FrameRGB& frame) {
         FrameProcessor p(store, cpu_options());
         load(p, frame);
         RenderSettings initial;
-        initial.style = find_style("anime");
+        initial.style = find_style("handdrawn");
         LivePipeline live(p, nullptr, nullptr, LiveOptions{}, initial);
         ControlRequest request;
-        request.style = "ghibli";
+        request.style = "3d";
         request.region = "eyes";
         live.apply_control(request);
         LiveStatus st = live.status();
-        CHECK(st.style == "anime" && !st.loading);
+        CHECK(st.style == "handdrawn" && !st.loading);
         CHECK(st.eyes_only); // the rest of the request still applies
         CHECK(live.telemetry_json(0.0).find("\"region\":\"eyes\"") != std::string::npos);
         std::vector<std::string> messages = live.take_messages();
         CHECK(messages.size() == 1);
-        CHECK(messages[0].find("ignored style request: style 'ghibli' needs an external model") == 0);
-        CHECK(messages[0].find("fetch_ghibli.sh") != std::string::npos);
+        CHECK(messages[0] == "ignored style request: " + why);
+        // Telemetry counts it and says why, without the local path of the model files.
+        CHECK(st.rejected == 1);
+        CHECK(st.rejected_note == "ignored style '3d': its model files are not installed");
+        CHECK(live.telemetry_json(0.0).find(",\"rejected\":1,\"rejected_note\":\"ignored style '3d': its model "
+                                            "files are not installed\"}") != std::string::npos);
+
+        request = ControlRequest{};
+        request.style = "no-such-style";
+        live.apply_control(request);
+        st = live.status();
+        CHECK(st.style == "handdrawn" && !st.loading);
+        messages = live.take_messages();
+        CHECK(messages.size() == 1);
+        CHECK(messages[0] == "ignored unknown style 'no-such-style' (available: " + style_names_csv() + ")");
 
         request = ControlRequest{};
         request.region = "nose";
@@ -646,88 +666,397 @@ void test_external_style_missing(const FrameRGB& frame) {
         CHECK(live.status().eyes_only); // unchanged
         messages = live.take_messages();
         CHECK(messages.size() == 1 && messages[0].find("ignored unknown region 'nose'") == 0);
+        CHECK(live.status().rejected == 3);
+        CHECK(live.status().rejected_note == "ignored unknown region 'nose' (face or eyes)");
         request.region = "face";
         live.apply_control(request);
         CHECK(!live.status().eyes_only);
         CHECK(live.telemetry_json(0.0).find("\"region\":\"face\"") != std::string::npos);
         CHECK(live.take_messages().empty());
+        // An accepted request leaves the record alone: it is a counter, not a state.
+        CHECK(live.status().rejected == 3);
+
+        // Several bad values in one request (a browser-source URL with two typos): each is
+        // reported, the good ones still apply.
+        request = ControlRequest{};
+        request.style = "typo";
+        request.background = "blurry";
+        request.region = "eyes";
+        request.strength = 0.25f;
+        live.apply_control(request);
+        st = live.status();
+        CHECK(st.style == "handdrawn" && st.eyes_only && st.strength == 0.25f);
+        CHECK(st.rejected == 5);
+        CHECK(st.rejected_note == "ignored unknown background 'blurry' (stylized or original)");
+        messages = live.take_messages();
+        CHECK(messages.size() == 2);
+        CHECK(messages[0].find("ignored unknown style 'typo'") == 0);
+        CHECK(messages[1] == st.rejected_note);
     }
 }
 
-// --- ... and with the model, when it is installed (the process environment is
-// searched like the application does; skipped cleanly otherwise).
-void test_full_frame_style(const ModelStore& store, const FrameRGB& frame) {
-    const StyleInfo* ghibli = find_style("ghibli");
-    if (!store.style_available(*ghibli)) {
-        std::cout << "pipeline_test: ghibli model not installed, skipping the full-frame style test\n";
-        return;
-    }
-    // 896x427 at the style's default width 512 is 512x244 -> 512x248 (multiple of 8).
-    ProcessorOptions opt = cpu_options();
-    opt.bg_width = 256;            // the global default does not apply ...
-    opt.bg_width_explicit = false; // ... unless the user gave it
-    FrameProcessor p(store, opt);
-    load(p, frame, "ghibli");
-    CHECK(p.stylizer_label().find(" + ") == std::string::npos); // one network
-    CHECK(p.backend_label().find("CPU") == 0);
+// --- Pre-style stage: virtual background and face smoothing.
 
+const uint8_t* pixel(const FrameRGB& f, int x, int y) {
+    return f.data.data() + (static_cast<size_t>(y) * f.width + x) * 3;
+}
+
+bool is_rgb(const FrameRGB& f, int x, int y, int r, int g, int b, int tol = 0) {
+    const uint8_t* p = pixel(f, x, y);
+    return std::abs(p[0] - r) <= tol && std::abs(p[1] - g) <= tol && std::abs(p[2] - b) <= tol;
+}
+
+// Mean absolute difference inside one rectangle.
+double block_diff(const FrameRGB& a, const FrameRGB& b, int x0, int y0, int w, int h) {
+    uint64_t sum = 0;
+    for (int y = y0; y < y0 + h; ++y) {
+        for (int x = x0; x < x0 + w; ++x) {
+            for (int c = 0; c < 3; ++c) {
+                sum += static_cast<uint64_t>(std::abs(pixel(a, x, y)[c] - pixel(b, x, y)[c]));
+            }
+        }
+    }
+    return static_cast<double>(sum) / (static_cast<double>(w) * h * 3);
+}
+
+RenderSettings backdrop_settings(const char* what, bool stylize) {
     RenderSettings settings;
-    settings.eyes_only = true;            // ignored by a full-frame style
-    settings.background_stylized = false; // ditto
-    const Result a = run(p, frame, 1000, settings);
-    CHECK(a.stats.stylized && a.stats.full_frame);
-    CHECK(a.stats.background_stylized && !a.stats.eyes_only);
-    CHECK(a.stats.faces == 0);
-    CHECK(a.stats.detect_ms == 0.0 && a.stats.head_ms == 0.0); // no detector, no head model
-    CHECK(a.stats.bg_ms > 0.0);
-    CHECK(a.out.width == frame.width && a.out.height == frame.height);
-    CHECK(mean_abs_diff(a.out, frame) > 3.0);
-    // The whole picture is redrawn, also far away from the face (the gray canvas
-    // on the right stays flat, so look at the photo's own corner).
-    CHECK(region_diff(a.out, frame, 0, 0, 120, 120).inside > 1.0);
+    settings.stylize = stylize;
+    std::string err;
+    CHECK(parse_backdrop(what, settings.backdrop, err));
+    return settings;
+}
 
-    // Deterministic, and strength blends the whole frame.
-    const Result b = run(p, frame, 1033, settings);
-    CHECK(mean_abs_diff(a.out, b.out) < 0.01);
-    RenderSettings half = settings;
-    half.strength = 0.5f;
-    const Result weak = run(p, frame, 1066, half);
-    const double full_d = mean_abs_diff(a.out, frame);
-    const double weak_d = mean_abs_diff(weak.out, frame);
-    CHECK(weak_d > full_d * 0.4 && weak_d < full_d * 0.6);
+void test_backdrop_and_beauty(const ModelStore& store, const FrameRGB& frame) {
+    // The face of models/test.jpg is around (330, 200); the right part of the
+    // canvas (x >= 640) is flat gray, far from the person.
+    constexpr int kFaceX = 300, kFaceY = 170, kFaceW = 60, kFaceH = 60;
+    constexpr int kFarX = 860, kFarY = 30;
 
-    // An explicit --bg-width wins over the style's default: a different input
-    // size gives a (slightly) different picture.
-    ProcessorOptions narrow = cpu_options();
-    narrow.bg_width = 256;
-    narrow.bg_width_explicit = true;
-    FrameProcessor q(store, narrow);
-    load(q, frame, "ghibli");
-    const Result c = run(q, frame, 1000, settings);
-    CHECK(c.stats.full_frame && c.stats.stylized);
-    CHECK(mean_abs_diff(c.out, a.out) > 0.5);
+    FrameProcessor p(store, cpu_options());
+    load(p, frame);
+    CHECK(p.backdrop_available());
+    // "auto" takes the cheap network on the CPU.
+    CHECK(p.segmenter_label().find("pphumanseg") != std::string::npos);
 
-    // Live switch to a face style and back: tracking restarts at once (no
-    // stale placement, no fade-in), like after a pause.
-    RenderSettings anime;
-    anime.style = find_style("anime");
-    int64_t t = 2000;
-    Result r = run(p, frame, t, anime);
-    for (int i = 0; i < 600 && p.active_style() != anime.style; ++i) {
-        sleep_ms(20);
-        t += 20;
-        r = run(p, frame, t, anime);
-        CHECK(r.stats.stylized);
+    // Nothing asked for: the frame passes through untouched, as before.
+    {
+        RenderSettings off;
+        off.stylize = false;
+        const Result r = run(p, frame, 1000, off);
+        CHECK(r.out.data == frame.data);
+        CHECK(!r.stats.pre_applied && !r.stats.backdrop && !r.stats.stylized && r.stats.smoothed == 0);
     }
-    CHECK(p.active_style() == anime.style);
-    r = run(p, frame, t + 20, anime);
-    CHECK(!r.stats.full_frame && r.stats.faces == 1 && r.stats.detect_ms > 0.0);
-    FrameProcessor fresh(store, cpu_options());
-    load(fresh, frame);
-    // (p's --bg-width is 256 like the fresh one's, and it is not "explicit":
-    // anime has no default of its own.)
-    const Result want = run(fresh, frame, 1000, RenderSettings{});
-    CHECK(mean_abs_diff(r.out, want.out) < 0.05);
+
+    // Plain virtual background (stylize off): the room is replaced, the person kept.
+    Result plain;
+    {
+        plain = run(p, frame, 2000, backdrop_settings("#00ff00", false));
+        CHECK(plain.stats.backdrop && plain.stats.pre_applied && !plain.stats.backdrop_only);
+        CHECK(!plain.stats.stylized && plain.stats.seg_ms > 0.0 && plain.stats.pre_ms > 0.0);
+        CHECK(is_rgb(plain.out, kFarX, kFarY, 0, 255, 0));
+        CHECK(is_rgb(plain.out, 5, 5, 0, 255, 0, 40)); // the photo's own background
+        CHECK(block_diff(plain.out, frame, kFaceX, kFaceY, kFaceW, kFaceH) < 1.0);
+        CHECK(p.take_runtime_warning().empty());
+    }
+
+    // An animated backdrop moves with the capture time; the person stays put.
+    {
+        const RenderSettings aurora = backdrop_settings("aurora", false);
+        const Result a = run(p, frame, 10'000, aurora);
+        const Result b = run(p, frame, 10'040, aurora);
+        const Result c = run(p, frame, 16'000, aurora);
+        CHECK(a.stats.backdrop && c.stats.backdrop);
+        CHECK(block_diff(a.out, c.out, 660, 20, 200, 200) > 1.0);
+        CHECK(block_diff(a.out, b.out, 660, 20, 200, 200) < block_diff(a.out, c.out, 660, 20, 200, 200));
+        CHECK(block_diff(a.out, c.out, kFaceX, kFaceY, kFaceW, kFaceH) < 1.0);
+    }
+
+    // Face smoothing alone: only the face changes.
+    {
+        RenderSettings beauty;
+        beauty.stylize = false;
+        beauty.beauty = 1.0f;
+        beauty.beauty_detail = 0.0f;
+        const Result r = run(p, frame, 20'000, beauty);
+        CHECK(r.stats.smoothed == 1 && r.stats.pre_applied && !r.stats.backdrop && !r.stats.stylized);
+        CHECK(r.stats.detect_ms > 0.0);
+        CHECK(block_diff(r.out, frame, kFaceX, kFaceY, kFaceW, kFaceH) > 0.3);
+        CHECK(block_diff(r.out, frame, 660, 0, 200, 400) == 0.0);
+        CHECK(block_diff(r.out, frame, 0, 0, 120, 100) == 0.0);
+        // Out-of-range and non-finite strengths are harmless.
+        beauty.beauty = std::numeric_limits<float>::quiet_NaN();
+        const Result nan = run(p, frame, 20'040, beauty);
+        CHECK(nan.out.data == frame.data && nan.stats.smoothed == 0);
+    }
+
+    // A face style on top: the head is drawn from the pre-processed frame and
+    // with --background original the backdrop shows as it is.
+    {
+        RenderSettings settings = backdrop_settings("#00ff00", true);
+        settings.background_stylized = false;
+        settings.beauty = 0.6f;
+        const Result r = run(p, frame, 30'000, settings);
+        CHECK(r.stats.stylized && r.stats.faces == 1 && r.stats.backdrop && r.stats.smoothed == 1);
+        CHECK(is_rgb(r.out, kFarX, kFarY, 0, 255, 0));
+        CHECK(block_diff(r.out, plain.out, kFaceX, kFaceY, kFaceW, kFaceH) > 3.0);
+        // The strength blend is with the pre-processed frame, never the room.
+        settings.strength = 0.5f;
+        settings.background_stylized = true;
+        const Result half = run(p, frame, 30'040, settings);
+        CHECK(half.stats.stylized && half.stats.background_stylized);
+        const uint8_t* px = pixel(half.out, kFarX, kFarY);
+        CHECK(px[1] > px[0] + 60 && px[1] > px[2] + 60); // still clearly the green backdrop
+        // Eyes only: everything but the eyes is the pre-processed frame.
+        settings.strength = 1.0f;
+        settings.eyes_only = true;
+        settings.beauty = 0.0f;
+        const Result eyes = run(p, frame, 30'080, settings);
+        CHECK(eyes.stats.stylized && eyes.stats.eyes_only && eyes.stats.faces == 1 && eyes.stats.backdrop);
+        CHECK(is_rgb(eyes.out, kFarX, kFarY, 0, 255, 0));
+        CHECK(block_diff(eyes.out, plain.out, 300, 330, 60, 60) < 1.5); // shoulder / hair: untouched
+    }
+
+    // No mask, no room: a failing segmenter leaves the backdrop alone on screen,
+    // and neither a face style nor the smoothing draws a face onto it.
+    {
+        std::atomic<bool> fail{true};
+        ProcessorOptions opt = cpu_options();
+        opt.segmenter_fault = [&fail] { return fail.load(); };
+        FrameProcessor q(store, opt);
+        load(q, frame);
+        RenderSettings settings = backdrop_settings("#00ff00", true);
+        settings.background_stylized = false;
+        settings.beauty = 1.0f;
+        const Result r = run(q, frame, 1000, settings);
+        CHECK(r.stats.backdrop && r.stats.backdrop_only && r.stats.faces == 0 && r.stats.smoothed == 0);
+        for (const uint8_t* px = r.out.data.data(); px < r.out.data.data() + r.out.data.size(); px += 3) {
+            if (px[0] != 0 || px[1] != 255 || px[2] != 0) {
+                CHECK(false && "a pixel of the real frame got through");
+                break;
+            }
+        }
+        CHECK(q.take_runtime_warning().find("backdrop only") != std::string::npos);
+        // Blur has nothing but the camera picture: without a mask all of it is blurred.
+        const Result blur = run(q, frame, 1040, backdrop_settings("blur", false));
+        CHECK(blur.stats.backdrop_only);
+        CHECK(block_diff(blur.out, frame, kFaceX, kFaceY, kFaceW, kFaceH) > 2.0);
+        // The mask comes back with the segmenter.
+        fail.store(false);
+        const Result ok = run(q, frame, 1080, backdrop_settings("#00ff00", false));
+        CHECK(!ok.stats.backdrop_only);
+        CHECK(block_diff(ok.out, frame, kFaceX, kFaceY, kFaceW, kFaceH) < 1.0);
+    }
+
+    // The matting network, asked for by name, on the CPU.
+    {
+        ProcessorOptions opt = cpu_options();
+        opt.matting_model = "matting_large";
+        opt.backdrop_required = true;
+        FrameProcessor q(store, opt);
+        std::string err;
+        CHECK(q.load_base(err));
+        CHECK(err.empty());
+        CHECK(q.segmenter_label().find("matting_large") != std::string::npos);
+        CHECK(q.active_style() == nullptr);
+        // Without a style loaded "stylize" has nothing to do: plain virtual background.
+        const Result r = run(q, frame, 1000, backdrop_settings("#00ff00", true));
+        CHECK(r.stats.backdrop && !r.stats.backdrop_only && !r.stats.stylized);
+        CHECK(is_rgb(r.out, kFarX, kFarY, 0, 255, 0));
+        CHECK(is_rgb(r.out, 5, 5, 0, 255, 0, 40));
+        CHECK(block_diff(r.out, frame, kFaceX, kFaceY, kFaceW, kFaceH) < 1.0);
+    }
+    {
+        ProcessorOptions opt = cpu_options();
+        opt.matting_model = "no_such_model";
+        opt.backdrop_required = true;
+        FrameProcessor q(store, opt);
+        std::string err;
+        CHECK(!q.load_base(err));
+        CHECK(err.find("unknown matting model 'no_such_model'") != std::string::npos);
+        // Not required: the processor loads, and says why there is no backdrop.
+        opt.backdrop_required = false;
+        FrameProcessor soft(store, opt);
+        err.clear();
+        CHECK(soft.load_base(err));
+        CHECK(!soft.backdrop_available());
+        CHECK(soft.backdrop_unavailable_reason().find("no_such_model") != std::string::npos);
+        // A backdrop that is requested anyway still hides the room.
+        const Result r = run(soft, frame, 1000, backdrop_settings("#00ff00", false));
+        CHECK(r.stats.backdrop_only && is_rgb(r.out, kFaceX, kFaceY, 0, 255, 0));
+    }
+
+    // An image backdrop is cover-fitted; without pixels the fallback colour shows.
+    {
+        ProcessorOptions opt = cpu_options();
+        FrameProcessor q(store, opt);
+        std::string err;
+        CHECK(q.load_base(err));
+        CHECK(!q.has_backdrop_image());
+        FrameRGB red;
+        red.width = 8;
+        red.height = 8;
+        red.data.assign(8 * 8 * 3, 0);
+        for (size_t i = 0; i < red.data.size(); i += 3) {
+            red.data[i] = 200;
+        }
+        FrameRGB broken = red;
+        broken.data.pop_back();
+        CHECK(!q.set_backdrop_image(broken));
+        CHECK(q.set_backdrop_image(red));
+        CHECK(q.has_backdrop_image());
+        const Result r = run(q, frame, 1000, backdrop_settings("./room.jpg", false));
+        CHECK(r.stats.backdrop && is_rgb(r.out, kFarX, kFarY, 200, 0, 0, 2));
+    }
+}
+
+// --- With --bg-every > 1 the stylized background of an earlier frame is reused.
+// A cached picture of the room must not be shown once a backdrop is requested
+// (and the backdrop must not linger after it is switched off).
+void test_backdrop_drops_background_cache(const ModelStore& store, const FrameRGB& frame) {
+    constexpr int kFarX = 860, kFarY = 30;
+    ProcessorOptions opt = cpu_options();
+    opt.bg_every = 8;
+    FrameProcessor p(store, opt);
+    load(p, frame);
+    RenderSettings room;
+    RenderSettings green = backdrop_settings("#00ff00", true);
+    const auto is_green = [&](const Result& r) {
+        const uint8_t* px = pixel(r.out, kFarX, kFarY);
+        return px[1] > px[0] + 60; // the style shifts the hue, the room is gray there
+    };
+    int64_t t = 1000;
+    for (int i = 0; i < 2; ++i, t += 40) {
+        const Result r = run(p, frame, t, room);
+        CHECK(r.stats.stylized && r.stats.background_stylized && !is_green(r));
+    }
+    // Frame 2 of 8: the cache from frame 0 still shows the room.
+    for (int i = 0; i < 2; ++i, t += 40) {
+        const Result r = run(p, frame, t, green);
+        CHECK(r.stats.stylized && r.stats.background_stylized && r.stats.backdrop);
+        CHECK(is_green(r));
+    }
+    // Another backdrop, and none at all, show at once as well.
+    {
+        const Result r = run(p, frame, t, backdrop_settings("#ff0000", true));
+        const uint8_t* px = pixel(r.out, kFarX, kFarY);
+        CHECK(px[0] > px[1] + 60);
+        t += 40;
+    }
+    {
+        const Result r = run(p, frame, t, room);
+        const uint8_t* px = pixel(r.out, kFarX, kFarY);
+        CHECK(!r.stats.backdrop && std::abs(px[0] - px[1]) < 40 && std::abs(px[0] - px[2]) < 40);
+    }
+}
+
+// --- Live control of the pre-style stage.
+void test_live_backdrop_control(const ModelStore& store, const FrameRGB& frame) {
+    const auto request = [](const char* backdrop) {
+        ControlRequest r;
+        r.backdrop = std::string(backdrop);
+        return r;
+    };
+    {
+        FrameProcessor processor(store, cpu_options());
+        std::string err;
+        CHECK(processor.load_base(err));
+        const std::vector<std::string> choices = backdrop_choices(processor);
+        CHECK(choices.size() == backdrop_registry().size());
+        CHECK(choices.front() == "none" && choices[1] == "blur");
+
+        LiveOptions lopt;
+        lopt.always_process = true;
+        RenderSettings initial;
+        initial.stylize = false;
+        LivePipeline live(processor, nullptr, nullptr, lopt, initial);
+        CHECK(live.status().backdrop == "none" && live.status().beauty == 0.0f);
+
+        live.apply_control(request("sakura"));
+        CHECK(live.status().backdrop == "sakura");
+        CHECK(live.telemetry_json(30.0).find("\"backdrop\":\"sakura\"") != std::string::npos);
+        live.apply_control(request("#0a0B0c"));
+        CHECK(live.status().backdrop == "#0a0b0c");
+        live.apply_control(request("blur:2.5"));
+        CHECK(live.status().backdrop == "blur:2.5");
+        CHECK(live.take_messages().empty());
+
+        // Never a file, whatever got past the HTTP layer; "image" needs --backdrop <file>.
+        for (const char* bad : {"room.jpg", "/etc/passwd", "../x", "image", "nonsense", "blur:99"}) {
+            live.apply_control(request(bad));
+            CHECK(live.status().backdrop == "blur:2.5");
+            const std::vector<std::string> notes = live.take_messages();
+            CHECK(notes.size() == 1 && notes[0].rfind("ignored backdrop request: ", 0) == 0);
+        }
+        live.apply_control(request("off"));
+        CHECK(live.status().backdrop == "none");
+
+        ControlRequest beauty;
+        beauty.beauty = 0.7f;
+        beauty.beauty_detail = 0.1f;
+        live.apply_control(beauty);
+        CHECK(live.status().beauty == 0.7f && live.status().beauty_detail == 0.1f);
+        const std::string json = live.telemetry_json(30.0);
+        for (const char* key : {"\"beauty\":0.7", "\"beauty_detail\":0.1", "\"seg_ms\":", "\"pre_ms\":",
+                                "\"backdrop_only\":false"}) {
+            CHECK(json.find(key) != std::string::npos);
+        }
+
+        // Frames flow with the stage on and stylization off, and report their cost.
+        live.apply_control(request("green"));
+        live.start();
+        for (int i = 0; i < 100 && live.status().frames < 3; ++i) {
+            PipelineFrame f;
+            f.rgb = frame;
+            f.t_ms = now_ms();
+            live.submit(f);
+            sleep_ms(50);
+        }
+        const LiveStatus st = live.status();
+        CHECK(st.frames >= 3 && st.stylized_frames >= 3);
+        CHECK(st.seg_ms > 0.0 && st.avg_seg_ms > 0.0 && st.avg_pre_ms > 0.0 && st.stylize_ms > 0.0);
+        CHECK(st.faces == 1 && !st.backdrop_only);
+        live.stop();
+    }
+    {
+        // The picture given on the command line can be switched back to by name.
+        FrameProcessor processor(store, cpu_options());
+        std::string err;
+        CHECK(processor.load_base(err));
+        FrameRGB image;
+        image.width = 4;
+        image.height = 4;
+        image.data.assign(4 * 4 * 3, 77);
+        CHECK(processor.set_backdrop_image(image));
+        CHECK(backdrop_choices(processor).back() == "image");
+        RenderSettings initial;
+        initial.backdrop.kind = BackdropKind::Image;
+        initial.backdrop.path = "/somewhere/private/room.jpg";
+        LivePipeline live(processor, nullptr, nullptr, LiveOptions{}, initial);
+        CHECK(live.status().backdrop == "image"); // the path is never published
+        CHECK(live.telemetry_json(0.0).find("private") == std::string::npos);
+        live.apply_control(request("blur"));
+        CHECK(live.status().backdrop == "blur");
+        live.apply_control(request("image"));
+        CHECK(live.status().backdrop == "image");
+        CHECK(live.take_messages().empty());
+    }
+    {
+        // No segmenter: every backdrop but "off" is refused, with the reason.
+        ProcessorOptions opt = cpu_options();
+        opt.load_segmenter = false;
+        FrameProcessor processor(store, opt);
+        std::string err;
+        CHECK(processor.load_base(err));
+        CHECK(backdrop_choices(processor).empty());
+        LivePipeline live(processor, nullptr, nullptr, LiveOptions{}, RenderSettings{});
+        live.apply_control(request("sakura"));
+        CHECK(live.status().backdrop == "none");
+        const std::vector<std::string> notes = live.take_messages();
+        CHECK(notes.size() == 1 && notes[0].find("no virtual background in this run") != std::string::npos);
+        live.apply_control(request("off"));
+        CHECK(live.take_messages().empty());
+    }
 }
 
 int main() {
@@ -747,8 +1076,10 @@ int main() {
     test_slow_frames_are_not_a_resume(store, frame);
     test_inference_failure_recovery(store, frame);
     test_eyes_only_region(store, frame);
-    test_external_style_missing(frame);
-    test_full_frame_style(store, frame);
+    test_unavailable_style_requests(tmp, frame);
+    test_backdrop_and_beauty(store, frame);
+    test_backdrop_drops_background_cache(store, frame);
+    test_live_backdrop_control(store, frame);
 
     fs::remove_all(tmp, ec);
     std::cout << "pipeline_test: OK\n";

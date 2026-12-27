@@ -2,7 +2,10 @@
 #include "vision/ncnn_loader.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
+#include <cstddef>
+
 #include "net.h"
 
 namespace acam {
@@ -14,6 +17,48 @@ constexpr float kScrfdNormRGB[3] = {1.0f / 128.0f, 1.0f / 128.0f, 1.0f / 128.0f}
 constexpr size_t kMaxNmsCandidates = 512;
 constexpr int kMinTargetSize = 160;
 constexpr int kMaxTargetSize = 960;
+constexpr int kInputAlign = 32;         // network input sides are multiples of the largest stride
+constexpr int kMinFrameSide = 9;        // smallest frame that can hold a face of kMinFaceSidePx
+constexpr float kMinFaceSidePx = 8.0f;  // smaller detections are dropped
+constexpr int kAnchorsPerCell = 2;
+constexpr int kBboxChannelsPerAnchor = 4;
+constexpr int kLandmarkCount = 5;
+constexpr int kKpsChannelsPerAnchor = kLandmarkCount * 2;
+constexpr const char* kInputBlob = "input.1";
+
+constexpr int align_up(int value) {
+    return (value + kInputAlign - 1) / kInputAlign * kInputAlign;
+}
+
+// The score / bbox / (optional) keypoint blobs of the three SCRFD feature strides.
+struct ScrfdOutputs {
+    struct Level {
+        int stride;
+        const char* score_name;
+        const char* bbox_name;
+        const char* kps_name;
+        ncnn::Mat score{};
+        ncnn::Mat bbox{};
+        ncnn::Mat kps{};
+    };
+    std::array<Level, 3> levels{{
+        {8, "score_8", "bbox_8", "kps_8"},
+        {16, "score_16", "bbox_16", "kps_16"},
+        {32, "score_32", "bbox_32", "kps_32"},
+    }};
+
+    // Runs the net on `in`; score and bbox blobs are required, keypoints are optional.
+    bool extract(const ncnn::Net& net, const ncnn::Mat& in) {
+        std::array<NcnnOutputSlot, 9> slots;
+        size_t n = 0;
+        for (Level& level : levels) {
+            slots[n++] = {level.score_name, &level.score, true};
+            slots[n++] = {level.bbox_name, &level.bbox, true};
+            slots[n++] = {level.kps_name, &level.kps, false};
+        }
+        return extract_ncnn_outputs(net, kInputBlob, in, slots);
+    }
+};
 
 bool is_finite_face_box(const FaceBox& box) {
     if (!std::isfinite(box.score) ||
@@ -44,26 +89,27 @@ void decode_scrfd_stride(int feat_stride,
 
     const bool has_kps = is_unpacked_fp32_mat(kps_blob) &&
                          kps_blob.d == 1 &&
-                         kps_blob.c >= 20 &&
+                         kps_blob.c >= kAnchorsPerCell * kKpsChannelsPerAnchor &&
                          kps_blob.w == w &&
                          kps_blob.h == h;
 
     const size_t uw = static_cast<size_t>(w);
     const float fstride = static_cast<float>(feat_stride);
 
-    for (int q = 0; q < 2; ++q) {
-        if (q >= score_blob.c || (q * 4 + 3) >= bbox_blob.c) break;
+    for (int q = 0; q < kAnchorsPerCell; ++q) {
+        const int bbox_base = q * kBboxChannelsPerAnchor;
+        if (q >= score_blob.c || (bbox_base + 3) >= bbox_blob.c) break;
         const float* score_ptr = score_blob.channel(q);
-        const float* bbox_ptr[4] = {
-            bbox_blob.channel(q * 4 + 0),
-            bbox_blob.channel(q * 4 + 1),
-            bbox_blob.channel(q * 4 + 2),
-            bbox_blob.channel(q * 4 + 3),
+        const float* bbox_ptr[kBboxChannelsPerAnchor] = {
+            bbox_blob.channel(bbox_base + 0),
+            bbox_blob.channel(bbox_base + 1),
+            bbox_blob.channel(bbox_base + 2),
+            bbox_blob.channel(bbox_base + 3),
         };
-        const float* kps_ptr[10] = {};
+        const float* kps_ptr[kKpsChannelsPerAnchor] = {};
         if (has_kps) {
-            for (int c = 0; c < 10; ++c) {
-                kps_ptr[c] = kps_blob.channel(q * 10 + c);
+            for (int c = 0; c < kKpsChannelsPerAnchor; ++c) {
+                kps_ptr[c] = kps_blob.channel(q * kKpsChannelsPerAnchor + c);
             }
         }
 
@@ -73,34 +119,42 @@ void decode_scrfd_stride(int feat_stride,
             for (int j = 0; j < w; ++j) {
                 const size_t idx = row_off + static_cast<size_t>(j);
                 const float prob = score_ptr[idx];
-                if (std::isfinite(prob) && (prob >= prob_thres)) {
-                    const float dx = bbox_ptr[0][idx] * fstride;
-                    const float dy = bbox_ptr[1][idx] * fstride;
-                    const float dw = bbox_ptr[2][idx] * fstride;
-                    const float dh = bbox_ptr[3][idx] * fstride;
+                if (!std::isfinite(prob) || !(prob >= prob_thres)) continue;
 
-                    const float cx = static_cast<float>(j) * fstride;
+                const float dx = bbox_ptr[0][idx] * fstride;
+                const float dy = bbox_ptr[1][idx] * fstride;
+                const float dw = bbox_ptr[2][idx] * fstride;
+                const float dh = bbox_ptr[3][idx] * fstride;
 
-                    FaceBox box{};
-                    box.x1 = cx - dx;
-                    box.y1 = cy - dy;
-                    box.x2 = cx + dw + 1.0f;
-                    box.y2 = cy + dh + 1.0f;
-                    box.score = prob;
-                    if (has_kps) {
-                        box.has_landmarks = true;
-                        for (int k = 0; k < 5; ++k) {
-                            box.landmarks[k].x = cx + kps_ptr[k * 2][idx] * fstride;
-                            box.landmarks[k].y = cy + kps_ptr[k * 2 + 1][idx] * fstride;
-                        }
+                const float cx = static_cast<float>(j) * fstride;
+
+                FaceBox box{};
+                box.x1 = cx - dx;
+                box.y1 = cy - dy;
+                box.x2 = cx + dw + 1.0f;
+                box.y2 = cy + dh + 1.0f;
+                box.score = prob;
+                if (has_kps) {
+                    box.has_landmarks = true;
+                    for (int k = 0; k < kLandmarkCount; ++k) {
+                        box.landmarks[k].x = cx + kps_ptr[k * 2][idx] * fstride;
+                        box.landmarks[k].y = cy + kps_ptr[k * 2 + 1][idx] * fstride;
                     }
-                    if (is_finite_face_box(box) && box.x2 > box.x1 && box.y2 > box.y1) {
-                        proposals.push_back(box);
-                    }
+                }
+                if (is_finite_face_box(box) && box.x2 > box.x1 && box.y2 > box.y1) {
+                    proposals.push_back(box);
                 }
             }
         }
     }
+}
+
+// Options of the convenience load overloads: default GPU device, fp16 on.
+InferenceOptions basic_options(bool use_vulkan, int cpu_threads) {
+    InferenceOptions options;
+    options.use_vulkan = use_vulkan;
+    options.cpu_threads = cpu_threads;
+    return options;
 }
 
 float iou(const FaceBox& a, const FaceBox& b) {
@@ -170,39 +224,30 @@ FaceDetector::~FaceDetector() = default;
 void FaceDetector::prepare_metadata(FaceModelKind kind, int target_size) {
     kind_ = kind;
     const int clamped_target = std::clamp(target_size, kMinTargetSize, kMaxTargetSize);
-    scrfd_target_size_ = std::clamp(((clamped_target + 16) / 32) * 32, kMinTargetSize, kMaxTargetSize);
+    scrfd_target_size_ = std::clamp(((clamped_target + kInputAlign / 2) / kInputAlign) * kInputAlign,
+                                    kMinTargetSize, kMaxTargetSize);
     model_name_ = face_model_name(kind_);
 }
 
 bool FaceDetector::probe_inference() const {
     const int probe_w = scrfd_target_size_;
-    const int probe_h = ((scrfd_target_size_ * 9 / 16 + 31) / 32) * 32;
+    const int probe_h = align_up(scrfd_target_size_ * 9 / 16); // a 16:9 frame
     ncnn::Mat in(probe_w, probe_h, 3);
     if (in.empty()) return false;
     in.fill(0.0f);
 
-    ncnn::Mat s8, b8, k8;
-    ncnn::Mat s16, b16, k16;
-    ncnn::Mat s32, b32, k32;
-    const NcnnOutputSlot slots[9] = {
-        {"score_8", &s8, true},
-        {"bbox_8", &b8, true},
-        {"kps_8", &k8, false},
-        {"score_16", &s16, true},
-        {"bbox_16", &b16, true},
-        {"kps_16", &k16, false},
-        {"score_32", &s32, true},
-        {"bbox_32", &b32, true},
-        {"kps_32", &k32, false},
-    };
-    if (!extract_ncnn_outputs(impl_->net, "input.1", in, slots, 9)) {
+    ScrfdOutputs outputs;
+    if (!outputs.extract(impl_->net, in)) {
         return false;
     }
-    auto valid_pair = [](const ncnn::Mat& s, const ncnn::Mat& b, const ncnn::Mat& k) {
+    const auto valid_level = [](const ScrfdOutputs::Level& level) {
+        const ncnn::Mat& s = level.score;
+        const ncnn::Mat& b = level.bbox;
+        const ncnn::Mat& k = level.kps;
         if (!is_unpacked_fp32_mat(s) || !is_unpacked_fp32_mat(b) ||
             s.d != 1 || b.d != 1 ||
             s.w <= 0 || s.h <= 0 ||
-            s.c < 2 || b.c < 8 ||
+            s.c < kAnchorsPerCell || b.c < kAnchorsPerCell * kBboxChannelsPerAnchor ||
             b.w != s.w || b.h != s.h) {
             return false;
         }
@@ -214,45 +259,48 @@ bool FaceDetector::probe_inference() const {
         }
         return true;
     };
-    return valid_pair(s8, b8, k8) && valid_pair(s16, b16, k16) && valid_pair(s32, b32, k32);
+    return std::all_of(outputs.levels.begin(), outputs.levels.end(), valid_level);
 }
 
-bool FaceDetector::load(FaceModelKind kind, const std::string& param_path, const std::string& bin_path,
-                        const InferenceOptions& options, std::string& err, int target_size) {
-    err.clear();
+void FaceDetector::reset_load_state() {
     loaded_ = false;
     uses_vulkan_ = false;
     model_name_.clear();
     backend_label_.clear();
-    prepare_metadata(kind, target_size);
+}
 
-    const bool ok = load_ncnn_net_with_probe(
-        impl_->net,
-        {"Face detector", model_name_, options.use_vulkan, options.cpu_threads,
-         options.gpu_index, options.fp16},
-        [&](std::string& attempt_err) {
-            return load_ncnn_net_files(impl_->net, param_path, bin_path, "face detector", attempt_err);
-        },
-        [&]() { return probe_inference(); },
-        err);
+bool FaceDetector::finish_load(bool ok) {
     if (!ok) {
         model_name_.clear();
         return false;
     }
-
     loaded_ = true;
     uses_vulkan_ = impl_->net.opt.use_vulkan_compute;
     backend_label_ = format_ncnn_backend_label(model_name_, impl_->net);
     return true;
 }
 
+bool FaceDetector::load(FaceModelKind kind, const std::string& param_path, const std::string& bin_path,
+                        const InferenceOptions& options, std::string& err, int target_size) {
+    err.clear();
+    reset_load_state();
+    prepare_metadata(kind, target_size);
+
+    const bool ok = load_ncnn_net_with_probe(
+        impl_->net,
+        make_ncnn_load_config("Face detector", model_name_, options),
+        [&](std::string& attempt_err) {
+            return load_ncnn_net_files(impl_->net, param_path, bin_path, "face detector", attempt_err);
+        },
+        [&]() { return probe_inference(); },
+        err);
+    return finish_load(ok);
+}
+
 bool FaceDetector::load_from_memory(FaceModelKind kind, const EmbeddedModelData& model,
                                     const InferenceOptions& options, std::string& err, int target_size) {
     err.clear();
-    loaded_ = false;
-    uses_vulkan_ = false;
-    model_name_.clear();
-    backend_label_.clear();
+    reset_load_state();
     prepare_metadata(kind, target_size);
 
     if (!validate_ncnn_embedded_model(model, "face detector", err)) {
@@ -263,34 +311,20 @@ bool FaceDetector::load_from_memory(FaceModelKind kind, const EmbeddedModelData&
 
     const bool ok = load_ncnn_net_with_probe(
         impl_->net,
-        {"Face detector", model_name_, options.use_vulkan, options.cpu_threads,
-         options.gpu_index, options.fp16},
+        make_ncnn_load_config("Face detector", model_name_, options),
         [&](std::string& attempt_err) {
-            return load_ncnn_net_memory(impl_->net,
-                                        reinterpret_cast<const char*>(model.param_data), model.param_size,
-                                        model.bin_data, model.bin_size, model_name_.c_str(), attempt_err);
+            return load_ncnn_net_memory(impl_->net, model, model_name_.c_str(), attempt_err);
         },
         [&]() { return probe_inference(); },
         err);
-    if (!ok) {
-        model_name_.clear();
-        return false;
-    }
-
-    loaded_ = true;
-    uses_vulkan_ = impl_->net.opt.use_vulkan_compute;
-    backend_label_ = format_ncnn_backend_label(model_name_, impl_->net);
-    return true;
+    return finish_load(ok);
 }
 
 bool FaceDetector::load_from_memory(FaceModelKind kind, const char* param_mem,
                                     const unsigned char* bin_mem, size_t bin_size,
                                     const InferenceOptions& options, std::string& err, int target_size) {
     err.clear();
-    loaded_ = false;
-    uses_vulkan_ = false;
-    model_name_.clear();
-    backend_label_.clear();
+    reset_load_state();
 
     size_t param_len = 0;
     if (!validate_ncnn_memory_buffers(param_mem, bin_mem, bin_size, param_len, "face detector", err)) {
@@ -310,33 +344,25 @@ bool FaceDetector::load_from_memory(FaceModelKind kind, const char* param_mem,
 
 bool FaceDetector::load(FaceModelKind kind, const std::string& param_path, const std::string& bin_path,
                         bool use_vulkan, int cpu_threads, std::string& err, int target_size) {
-    InferenceOptions options;
-    options.use_vulkan = use_vulkan;
-    options.cpu_threads = cpu_threads;
-    return load(kind, param_path, bin_path, options, err, target_size);
+    return load(kind, param_path, bin_path, basic_options(use_vulkan, cpu_threads), err, target_size);
 }
 
 bool FaceDetector::load_from_memory(FaceModelKind kind, const EmbeddedModelData& model,
                                     bool use_vulkan, int cpu_threads, std::string& err, int target_size) {
-    InferenceOptions options;
-    options.use_vulkan = use_vulkan;
-    options.cpu_threads = cpu_threads;
-    return load_from_memory(kind, model, options, err, target_size);
+    return load_from_memory(kind, model, basic_options(use_vulkan, cpu_threads), err, target_size);
 }
 
 bool FaceDetector::load_from_memory(FaceModelKind kind, const char* param_mem,
                                     const unsigned char* bin_mem, size_t bin_size,
                                     bool use_vulkan, int cpu_threads, std::string& err, int target_size) {
-    InferenceOptions options;
-    options.use_vulkan = use_vulkan;
-    options.cpu_threads = cpu_threads;
-    return load_from_memory(kind, param_mem, bin_mem, bin_size, options, err, target_size);
+    return load_from_memory(kind, param_mem, bin_mem, bin_size,
+                            basic_options(use_vulkan, cpu_threads), err, target_size);
 }
 
 std::vector<FaceBox> FaceDetector::detect_rgb(const uint8_t* rgb, int width, int height,
                                               float conf_thres, float nms_thres) const {
     if (!loaded_ || !rgb || !is_valid_rgb24_dims(width, height) ||
-        width < 9 || height < 9 ||
+        width < kMinFrameSide || height < kMinFrameSide ||
         !std::isfinite(conf_thres) || conf_thres > 1.0f ||
         !std::isfinite(nms_thres)) {
         return {};
@@ -362,36 +388,23 @@ std::vector<FaceBox> FaceDetector::detect_scrfd(const uint8_t* rgb, int width, i
     ncnn::Mat in = ncnn_from_pixels_resize_c3(rgb, ncnn::Mat::PIXEL_RGB, width, height, w, h);
     if (in.empty()) return {};
 
-    const int wpad = (w + 31) / 32 * 32 - w;
-    const int hpad = (h + 31) / 32 * 32 - h;
+    const int wpad = align_up(w) - w;
+    const int hpad = align_up(h) - h;
     ncnn::Mat in_pad = ncnn_pad_constant(
         in, hpad / 2, hpad - hpad / 2, wpad / 2, wpad - wpad / 2, 0.0f, impl_->net);
     if (in_pad.empty()) return {};
     in_pad.substract_mean_normalize(kScrfdMeanRGB, kScrfdNormRGB);
 
-    ncnn::Mat s8, b8, k8;
-    ncnn::Mat s16, b16, k16;
-    ncnn::Mat s32, b32, k32;
-    const NcnnOutputSlot slots[9] = {
-        {"score_8", &s8, true},
-        {"bbox_8", &b8, true},
-        {"kps_8", &k8, false},
-        {"score_16", &s16, true},
-        {"bbox_16", &b16, true},
-        {"kps_16", &k16, false},
-        {"score_32", &s32, true},
-        {"bbox_32", &b32, true},
-        {"kps_32", &k32, false},
-    };
-    if (!extract_ncnn_outputs(impl_->net, "input.1", in_pad, slots, 9)) {
+    ScrfdOutputs outputs;
+    if (!outputs.extract(impl_->net, in_pad)) {
         return {};
     }
 
     std::vector<FaceBox> proposals;
     proposals.reserve(64);
-    decode_scrfd_stride(8, s8, b8, k8, conf_thres, proposals);
-    decode_scrfd_stride(16, s16, b16, k16, conf_thres, proposals);
-    decode_scrfd_stride(32, s32, b32, k32, conf_thres, proposals);
+    for (const ScrfdOutputs::Level& level : outputs.levels) {
+        decode_scrfd_stride(level.stride, level.score, level.bbox, level.kps, conf_thres, proposals);
+    }
 
     std::vector<FaceBox> kept = nms(proposals, nms_thres);
     const float pad_x = static_cast<float>(wpad / 2);
@@ -412,7 +425,7 @@ std::vector<FaceBox> FaceDetector::detect_scrfd(const uint8_t* rgb, int width, i
                 lm.y = std::clamp((lm.y - pad_y) / scale, 0.0f, max_y);
             }
         }
-        if (f.x2 - f.x1 >= 8.0f && f.y2 - f.y1 >= 8.0f) {
+        if (f.x2 - f.x1 >= kMinFaceSidePx && f.y2 - f.y1 >= kMinFaceSidePx) {
             result.push_back(f);
         }
     }

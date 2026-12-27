@@ -328,7 +328,7 @@ if [[ "${VER_OUT}" != "anime-cam ${VERSION} ("*"self-contained"* ]]; then
 fi
 
 STYLES_OUT="$("${STAGED_BIN}" --list-styles)"
-for style in anime 3d handdrawn sketch artstyle design illustration paint; do
+for style in 3d handdrawn sketch artstyle illustration paint; do
     if ! grep -Eq "^  ${style} " <<< "${STYLES_OUT}"; then
         echo "ERROR: --list-styles does not list style '${style}'" >&2
         exit 1
@@ -339,7 +339,24 @@ if grep -q 'embedded: no' <<< "${STYLES_OUT}"; then
     printf '%s\n' "${STYLES_OUT}" >&2
     exit 1
 fi
-echo "==> Style audit passed: all 8 styles listed with embedded models"
+echo "==> Style audit passed: all 6 styles listed with embedded models"
+
+# The virtual background needs its two person-mask networks in the binary too.
+BACKDROPS_OUT="$("${STAGED_BIN}" --list-backdrops)"
+for backdrop in off blur aurora sunset sakura starfield speedlines bokeh sky; do
+    if ! grep -Eq "^  ${backdrop} " <<< "${BACKDROPS_OUT}"; then
+        echo "ERROR: --list-backdrops does not list '${backdrop}'" >&2
+        exit 1
+    fi
+done
+for stem in matting_large pphumanseg; do
+    if ! grep -Fq "${stem} (embedded: yes)" <<< "${BACKDROPS_OUT}"; then
+        echo "ERROR: person-mask model '${stem}' is not embedded in the binary:" >&2
+        printf '%s\n' "${BACKDROPS_OUT}" >&2
+        exit 1
+    fi
+done
+echo "==> Backdrop audit passed: 9 backdrops listed, both person-mask models embedded"
 
 # 3. Publish audited standalone single-file binary (zero external libs/models needed)
 cp -- "${STAGED_BIN}" "${STANDALONE_BIN}"
@@ -356,7 +373,8 @@ fi
 write_third_party_notices() {
     local out="$1" name
     local -a texts=(ncnn-LICENSE.txt glslang-LICENSE.txt libjpeg-turbo-LICENSE.md
-                    libjpeg-turbo-README.ijg Apache-2.0.txt animegan2-pytorch-LICENSE.txt)
+                    libjpeg-turbo-README.ijg Apache-2.0.txt animegan2-pytorch-LICENSE.txt
+                    longpipe-WEIGHTS_LICENSE.txt)
     if [[ ! -s "${ROOT_DIR}/THIRD_PARTY_NOTICES.md" ]]; then
         echo "ERROR: THIRD_PARTY_NOTICES.md is missing; refusing to package without third-party notices" >&2
         exit 1
@@ -403,7 +421,8 @@ Quick Start:
 
   4) Add in OBS Studio:
        Sources -> '+' -> Browser
-       Anime camera: http://127.0.0.1:8788/camera?mirror=1
+       Anime camera: http://127.0.0.1:8788/camera/artstyle?mirror=1
+       (one URL per style, every setting as a URL parameter: http://127.0.0.1:8788/help)
 
   5) Optional v4l2loopback virtual camera (any app that reads a webcam):
        ./anime-cam --device 0 --loopback /dev/video10
@@ -414,19 +433,22 @@ Quick Start:
   Replace only the eyes and keep the rest of the camera picture:
        ./anime-cam --device 0 --region eyes
 
+  Virtual background and face smoothing, applied before the style:
+       ./anime-cam --device 0 --backdrop sakura --beauty 0.5
+       ./anime-cam --list-backdrops
+
   Full option list:
        ./anime-cam --help
 
 Licences:
   The anime-cam source code is MIT (see LICENSE). The embedded model weights
   keep their authors' terms: DCT-Net stylizers (DAMO Academy / ModelScope) are
-  Apache-2.0, the "paint" model (bryandlee/animegan2-pytorch) is MIT, and the
-  SCRFD face detector weights (InsightFace) are for NON-COMMERCIAL RESEARCH
+  Apache-2.0, the "paint" model (bryandlee/animegan2-pytorch) is MIT, the
+  person-mask models are MIT (Longpipe matting) and Apache-2.0 (PP-HumanSeg),
+  and the SCRFD face detector weights (InsightFace) are for NON-COMMERCIAL RESEARCH
   USE ONLY. Details: https://github.com/w0rxbend/anime-cam/blob/main/models/README.md
   THIRD-PARTY-NOTICES.txt holds the notices and licence texts of the linked
   libraries (ncnn, glslang, libjpeg-turbo) and of the embedded weights.
-  The optional "ghibli" style (AnimeGANv3, non-commercial) is NOT included;
-  --list-styles says how to fetch it.
 EOF
 chmod 0644 -- "${STAGE_DIR}/${PKG_BASE}/README.txt"
 

@@ -51,15 +51,11 @@ mkdir -p "$WORK" "$OUT" "$BASE"
 
 # shipped stem              upstream file (relative to $DL/dctnet)   parity kind
 DCTNET_MODELS="
-dctnet_anime_h              anime/cartoon_anime_h.pb                 dctnet_head
-dctnet_anime_bg             anime/cartoon_anime_bg.pb                dctnet_bg
 dctnet_3d_h                 3d/cartoon_h.pb                          dctnet_head
 dctnet_handdrawn_h          handdrawn/cartoon_h.pb                   dctnet_head
 dctnet_handdrawn_bg         handdrawn/cartoon_bg.pb                  dctnet_bg
 dctnet_sketch_h             sketch/cartoon_h.pb                      dctnet_head
 dctnet_artstyle_h           artstyle/cartoon_h.pb                    dctnet_head
-dctnet_design_h             sd-design/cartoon_h.pb                   dctnet_head
-dctnet_design_bg            sd-design/cartoon_bg.pb                  dctnet_bg
 dctnet_illustration_h       sd-illustration/cartoon_h.pb             dctnet_head
 "
 
@@ -75,7 +71,7 @@ FP=face_paint_512_v2
 "$PY" "$HERE/export_facepaint.py" "$DL/facepaint/$FP.pt" "$OUT/$FP.ncnn" --weights fp16 --work "$WORK/facepaint"
 "$PY" "$HERE/export_facepaint.py" "$DL/facepaint/$FP.pt" "$BASE/$FP.ncnn" --weights fp32 --work "$WORK/facepaint"
 
-"$PY" "$HERE/make_alpha.py" "$DL/dctnet/anime/alpha.jpg" "$OUT/dctnet_alpha_288.gray"
+"$PY" "$HERE/make_alpha.py" "$DL/dctnet/3d/alpha.jpg" "$OUT/dctnet_alpha_288.gray"
 
 status=0
 if [ "$PARITY" = 1 ]; then

@@ -239,7 +239,7 @@ jobs:
 
           STYLES_OUT="$(cd "${EMPTY_DIR}" && env -u DISPLAY -u WAYLAND_DISPLAY ./anime-cam --list-styles)"
           printf '%s\n' "${STYLES_OUT}"
-          for style in anime 3d handdrawn sketch artstyle design illustration paint; do
+          for style in 3d handdrawn sketch artstyle illustration paint; do
             if ! grep -Eq "^  ${style} " <<< "${STYLES_OUT}"; then
               echo "ERROR: --list-styles does not list style '${style}'" >&2
               exit 1
@@ -255,25 +255,25 @@ jobs:
           fi
           grep -Fq 'Regions (--region): face (default), eyes' <<< "${STYLES_OUT}"
 
-          # The optional ghibli style is never embedded. With an empty data directory it must be
-          # listed as not installed, and asking for it must fail cleanly.
-          NO_MODELS=(env -u DISPLAY -u WAYLAND_DISPLAY -u ANIME_CAM_MODELS
-                     HOME="${EMPTY_DIR}/home" XDG_DATA_HOME="${EMPTY_DIR}/home/data" XDG_DATA_DIRS="${EMPTY_DIR}/home/share")
-          mkdir -p -- "${EMPTY_DIR}/home"
-          GHIBLI_OUT="$(cd "${EMPTY_DIR}" && "${NO_MODELS[@]}" ./anime-cam --list-styles)"
-          grep -Eq '^  ghibli ' <<< "${GHIBLI_OUT}"
-          grep -Fq 'external: not installed' <<< "${GHIBLI_OUT}"
-          if (cd "${EMPTY_DIR}" && "${NO_MODELS[@]}" ./anime-cam --cpu --quiet --style ghibli --image "${GITHUB_WORKSPACE}/models/test.jpg" --out "${EMPTY_DIR}/out-ghibli.jpg") 2> "${EMPTY_DIR}/ghibli.err"; then
-            echo "ERROR: --style ghibli succeeded although its external model is not installed" >&2
-            exit 1
-          fi
-          cat "${EMPTY_DIR}/ghibli.err"
-          grep -Fq "style 'ghibli' needs an external model that is not installed" "${EMPTY_DIR}/ghibli.err"
+          BACKDROPS_OUT="$(cd "${EMPTY_DIR}" && env -u DISPLAY -u WAYLAND_DISPLAY ./anime-cam --list-backdrops)"
+          printf '%s\n' "${BACKDROPS_OUT}"
+          for backdrop in off blur aurora sunset sakura starfield speedlines bokeh sky; do
+            if ! grep -Eq "^  ${backdrop} " <<< "${BACKDROPS_OUT}"; then
+              echo "ERROR: --list-backdrops does not list '${backdrop}'" >&2
+              exit 1
+            fi
+          done
+          for stem in matting_large pphumanseg; do
+            if ! grep -Fq "${stem} (embedded: yes)" <<< "${BACKDROPS_OUT}"; then
+              echo "ERROR: person-mask model '${stem}' is not embedded in the binary" >&2
+              exit 1
+            fi
+          done
 
           (cd "${EMPTY_DIR}" && env -u DISPLAY -u WAYLAND_DISPLAY ./anime-cam --list-devices)
 
           # One-shot stylization on CPU (runners have no Vulkan device) using only embedded models:
-          # the default style (artstyle, DCT-Net head model run twice), anime (separate head and
+          # the default style (artstyle, DCT-Net head model run twice), handdrawn (separate head and
           # background models), paint (AnimeGANv2) and the eyes-only region.
           check_image() {
             local name="$1" expect="$2"
@@ -290,9 +290,19 @@ jobs:
             grep -Fq -- "${expect}" <<< "${summary}"
           }
           check_image default "style artstyle, faces 1, region face"
-          check_image anime "style anime, faces 1, region face" --style anime
+          check_image handdrawn "style handdrawn, faces 1, region face" --style handdrawn
           check_image paint "style paint, faces 1, region face" --style paint
           check_image eyes "style 3d, faces 1, region eyes" --style 3d --region eyes
+          # Virtual background and face smoothing with both embedded person-mask networks
+          # (auto takes pphumanseg on the CPU), with and without a style.
+          check_image backdrop "style off, backdrop sakura, smoothed faces 1" --no-stylize --backdrop sakura --beauty 0.5
+          check_image backdrop-styled "background stylized, backdrop blur" --style 3d --backdrop blur
+          check_image backdrop-matting "style off, backdrop #204060" --no-stylize --backdrop '#204060' --matting-model matting_large
+          if (cd "${EMPTY_DIR}" && env -u DISPLAY -u WAYLAND_DISPLAY ./anime-cam --cpu --quiet --no-stylize --backdrop no-such-backdrop --image "${GITHUB_WORKSPACE}/models/test.jpg" --out "${EMPTY_DIR}/out-bad-backdrop.jpg") 2> "${EMPTY_DIR}/backdrop.err"; then
+            echo "ERROR: an unknown --backdrop was accepted" >&2
+            exit 1
+          fi
+          grep -Fq "unknown backdrop 'no-such-backdrop'" "${EMPTY_DIR}/backdrop.err"
 
           echo "--- Verify AppImage (unpacked run: no FUSE needed) ---"
           APPIMAGE="${GITHUB_WORKSPACE}/dist/anime-cam-linux-${ARCH}.AppImage"
@@ -337,7 +347,7 @@ jobs:
             fi
           done
           grep -Fxq 'Terminal=true' "${APPDIR}/anime-cam.desktop"
-          grep -Fq 'Not distributed: AnimeGANv3 Ghibli weights' "${APPDIR}/usr/share/doc/anime-cam/THIRD-PARTY-NOTICES.txt"
+          grep -Fq 'Longpipe Model Weights License' "${APPDIR}/usr/share/doc/anime-cam/THIRD-PARTY-NOTICES.txt"
 
           echo "--- Verify .tar.gz and .deb packages ---"
           TAR_LIST="$(tar -tzf "${GITHUB_WORKSPACE}/dist/anime-cam-linux-${ARCH}.tar.gz")"
@@ -362,7 +372,7 @@ jobs:
           dpkg-deb --info "${DEB_FILE}"
           dpkg-deb --contents "${DEB_FILE}"
           DEB_COPYRIGHT="$(dpkg-deb --fsys-tarfile "${DEB_FILE}" | tar -xO ./usr/share/doc/anime-cam/copyright)"
-          grep -Fq 'Not distributed: AnimeGANv3 Ghibli weights' <<< "${DEB_COPYRIGHT}"
+          grep -Fq 'Longpipe Model Weights License' <<< "${DEB_COPYRIGHT}"
 
           echo "--- Verify per-architecture SHA-256 checksums ---"
           (cd "${GITHUB_WORKSPACE}/dist" && sha256sum -c "SHA256SUMS-${ARCH}.txt")
@@ -401,7 +411,6 @@ jobs:
                 bin="/dist/anime-cam-linux-${ARCH}"
                 "${bin}" --version
                 "${bin}" --list-styles | grep -E "^  artstyle .*\(default\)$"
-                "${bin}" --list-styles | grep -F "external: not installed"
                 "${bin}" --cpu --image /test.jpg --out /tmp/o.jpg
                 is_jpeg /tmp/o.jpg
                 mkdir /tmp/x && tar -xzf "${bin}.tar.gz" -C /tmp/x
@@ -553,7 +562,7 @@ jobs:
           cat > release-body.md <<EOF
           ## anime-cam \`${TAG}\`: real-time anime webcam for OBS on Linux
 
-          One self-contained executable: static **ncnn** (Vulkan GPU, automatic CPU fallback), static **libturbojpeg**, and the face detector and all eight built-in styles embedded in the binary. Built on **Ubuntu 22.04**, so it needs only \`glibc >= 2.35\` (Ubuntu 22.04+, Debian 12+, Fedora, Arch) and, for the GPU path, the Vulkan loader and driver the distribution already ships.
+          One self-contained executable: static **ncnn** (Vulkan GPU, automatic CPU fallback), static **libturbojpeg**, and the face detector, all six built-in styles and the two person-mask networks of the virtual background embedded in the binary. Built on **Ubuntu 22.04**, so it needs only \`glibc >= 2.35\` (Ubuntu 22.04+, Debian 12+, Fedora, Arch) and, for the GPU path, the Vulkan loader and driver the distribution already ships.
 
           ### Downloads
           | Architecture | AppImage | Tarball (binary, README, licences) | Debian / Ubuntu \`.deb\` | Standalone binary |
@@ -587,7 +596,7 @@ jobs:
           - \`--loopback /dev/video10\` also feeds a \`v4l2loopback\` virtual camera for other apps.
 
           ### Licences
-          The anime-cam code is MIT. The embedded DCT-Net style weights are Apache-2.0 and the \`paint\` weights MIT, but the embedded SCRFD face detector weights (InsightFace) are for **non-commercial research use only**, so these binaries are not cleared for commercial use. The optional \`ghibli\` style (AnimeGANv3, non-commercial) is not included in any download. Details are in \`THIRD-PARTY-NOTICES.txt\` inside the tarball and the AppImage (\`usr/share/doc/anime-cam/\`) and in the \`.deb\` copyright file.
+          The anime-cam code is MIT. The embedded DCT-Net style weights are Apache-2.0, the \`paint\` weights MIT and the person-mask weights MIT (Longpipe matting) and Apache-2.0 (PP-HumanSeg), but the embedded SCRFD face detector weights (InsightFace) are for **non-commercial research use only**, so these binaries are not cleared for commercial use. Details are in \`THIRD-PARTY-NOTICES.txt\` inside the tarball and the AppImage (\`usr/share/doc/anime-cam/\`) and in the \`.deb\` copyright file.
 
           ### Verify integrity and provenance
           \`\`\`bash

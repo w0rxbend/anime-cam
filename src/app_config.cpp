@@ -1,11 +1,15 @@
 #include "app_config.hpp"
 
 #include "core/format_utils.hpp"
+#include "features/style_registry.hpp" // names of the --background / --region choices (header-only use)
 
 #include <algorithm>
 #include <arpa/inet.h>
+#include <cstddef>
 #include <iostream>
 #include <netinet/in.h>
+#include <string>
+#include <string_view>
 #include <thread>
 #include <utility>
 
@@ -30,13 +34,13 @@ bool check_float_range(float value, float lo, float hi, const char* err_msg, std
     return true;
 }
 
-bool has_nul(const std::string& s) {
-    return s.find('\0') != std::string::npos;
+bool has_nul(std::string_view s) {
+    return s.find('\0') != std::string_view::npos;
 }
 
 // Name token that additionally may not start with '-', so a forgotten value
 // ("--style --mirror") is reported instead of silently eating the next flag.
-bool is_cli_name(const std::string& s) {
+bool is_cli_name(std::string_view s) {
     return is_name_token(s) && s.front() != '-';
 }
 
@@ -116,11 +120,11 @@ bool validate_style_config(const AppConfig& cfg, std::string& err) {
         err = "Invalid --style name (expected 1..64 characters from A-Z a-z 0-9 _ . -, not starting with '-')";
         return false;
     }
-    if (cfg.background != "stylized" && cfg.background != "original") {
+    if (cfg.background != kBackgroundStylized && cfg.background != kBackgroundOriginal) {
         err = "Invalid --background (choose stylized or original)";
         return false;
     }
-    if (cfg.region != "face" && cfg.region != "eyes") {
+    if (cfg.region != kRegionFace && cfg.region != kRegionEyes) {
         err = "Invalid --region (choose face or eyes)";
         return false;
     }
@@ -138,6 +142,48 @@ bool validate_style_config(const AppConfig& cfg, std::string& err) {
         return false;
     }
     return true;
+}
+
+// Longest --backdrop text accepted (it may be a file path).
+constexpr size_t kMaxBackdropTextLength = 4096;
+
+bool validate_prestage_config(const AppConfig& cfg, std::string& err) {
+    // The backdrop text itself (preset, colour, file) is parsed by main, which
+    // knows the backdrop registry.
+    if (trim(cfg.backdrop).empty() || has_nul(cfg.backdrop) || cfg.backdrop.size() > kMaxBackdropTextLength) {
+        err = "Invalid --backdrop (expected off, blur, #rrggbb, a preset name or a JPEG file)";
+        return false;
+    }
+    if (!check_float_range(cfg.backdrop_time, 0.0f, 86400.0f, "Invalid --backdrop-time (expected 0..86400 seconds)",
+                           err)) {
+        return false;
+    }
+    if (!check_float_range(cfg.beauty, 0.0f, 1.0f, "Invalid --beauty (expected 0..1)", err)) {
+        return false;
+    }
+    if (!check_float_range(cfg.beauty_detail, 0.0f, 1.0f, "Invalid --beauty-detail (expected 0..1)", err)) {
+        return false;
+    }
+    if (cfg.matting_model != "auto" && cfg.matting_model != "matting_large" && cfg.matting_model != "pphumanseg") {
+        err = "Unsupported --matting-model '" + cfg.matting_model + "' (choose auto, matting_large or pphumanseg)";
+        return false;
+    }
+    return true;
+}
+
+// Accepts /dev/<something> or, as shorthand, a bare device number
+// (--loopback 10 == /dev/video10), which is rewritten to the full path.
+bool normalize_loopback_path(std::string& loopback) {
+    constexpr std::string_view kDevPrefix = "/dev/";
+    int idx = -1;
+    if (parse_strict_int(loopback, idx)) {
+        if (idx < 0) {
+            return false;
+        }
+        loopback = "/dev/video" + std::to_string(idx);
+        return true;
+    }
+    return !has_nul(loopback) && loopback.starts_with(kDevPrefix) && loopback.size() > kDevPrefix.size();
 }
 
 bool validate_and_normalize_output_config(AppConfig& cfg, std::string& err) {
@@ -162,16 +208,7 @@ bool validate_and_normalize_output_config(AppConfig& cfg, std::string& err) {
         return false;
     }
     if (!cfg.loopback.empty()) {
-        // Accept a bare device number as shorthand: --loopback 10 == /dev/video10.
-        int idx = -1;
-        if (parse_strict_int(cfg.loopback, idx)) {
-            if (idx < 0) {
-                err = "Invalid --loopback (expected /dev/videoN or a device number): '" + cfg.loopback + "'";
-                return false;
-            }
-            cfg.loopback = "/dev/video" + std::to_string(idx);
-        } else if (has_nul(cfg.loopback) || cfg.loopback.rfind("/dev/", 0) != 0 ||
-                   cfg.loopback.size() <= 5) {
+        if (!normalize_loopback_path(cfg.loopback)) {
             err = "Invalid --loopback (expected /dev/videoN or a device number): '" + cfg.loopback + "'";
             return false;
         }
@@ -194,7 +231,7 @@ enum class FlagParseStatus {
     Error,
 };
 
-FlagParseStatus from_parse_ok(bool ok) {
+constexpr FlagParseStatus from_parse_ok(bool ok) noexcept {
     return ok ? FlagParseStatus::Matched : FlagParseStatus::Error;
 }
 
@@ -209,9 +246,10 @@ public:
     CliArgCursor(int argc, const char* const* argv, std::string& err)
         : argc_(argc), argv_(argv), err_(err) {}
 
-    bool has_next() const { return index_ < argc_; }
+    [[nodiscard]] bool has_next() const noexcept { return index_ < argc_; }
 
-    bool next_flag(std::string& flag) {
+    // Precondition: has_next().
+    [[nodiscard]] bool next_flag(std::string& flag) {
         if (argv_[index_] == nullptr) {
             err_ = "Invalid CLI argument (null entry)";
             return false;
@@ -220,7 +258,7 @@ public:
         return true;
     }
 
-    bool need_val(const std::string& flag, std::string& out) {
+    [[nodiscard]] bool need_val(const std::string& flag, std::string& out) {
         if (index_ >= argc_ || argv_[index_] == nullptr) {
             err_ = "Missing value for " + flag;
             return false;
@@ -229,29 +267,16 @@ public:
         return true;
     }
 
-    bool need_non_empty_val(const std::string& flag, std::string& out) {
-        std::string val;
-        if (!need_val(flag, val)) return false;
-        if (val.empty()) {
-            err_ = "Empty value for " + flag;
-            return false;
-        }
-        out = std::move(val);
-        return true;
+    [[nodiscard]] bool need_non_empty_val(const std::string& flag, std::string& out) {
+        return need_val_unless(flag, out, [](const std::string& val) { return val.empty(); });
     }
 
-    bool need_non_blank_val(const std::string& flag, std::string& out) {
-        std::string val;
-        if (!need_val(flag, val)) return false;
-        if (trim(val).empty()) {
-            err_ = "Empty value for " + flag;
-            return false;
-        }
-        out = std::move(val);
-        return true;
+    // Like need_non_empty_val, but whitespace alone counts as empty too.
+    [[nodiscard]] bool need_non_blank_val(const std::string& flag, std::string& out) {
+        return need_val_unless(flag, out, [](const std::string& val) { return trim(val).empty(); });
     }
 
-    bool parse_int(const std::string& flag, int& target) {
+    [[nodiscard]] bool parse_int(const std::string& flag, int& target) {
         std::string val;
         if (!need_val(flag, val)) return false;
         if (!parse_strict_int(val, target)) {
@@ -261,7 +286,7 @@ public:
         return true;
     }
 
-    bool parse_float(const std::string& flag, float& target) {
+    [[nodiscard]] bool parse_float(const std::string& flag, float& target) {
         std::string val;
         if (!need_val(flag, val)) return false;
         if (!parse_strict_float(val, target)) {
@@ -272,6 +297,19 @@ public:
     }
 
 private:
+    // `out` is only written when a value is present and not rejected.
+    template <class IsRejected>
+    bool need_val_unless(const std::string& flag, std::string& out, IsRejected is_rejected) {
+        std::string val;
+        if (!need_val(flag, val)) return false;
+        if (is_rejected(val)) {
+            err_ = "Empty value for " + flag;
+            return false;
+        }
+        out = std::move(val);
+        return true;
+    }
+
     int argc_ = 0;
     const char* const* argv_ = nullptr;
     int index_ = 1;
@@ -283,6 +321,8 @@ bool parse_switch_flag(const std::string& flag, AppConfig& cfg) {
         cfg.list_devices = true;
     } else if (flag == "--list-styles") {
         cfg.list_styles = true;
+    } else if (flag == "--list-backdrops") {
+        cfg.list_backdrops = true;
     } else if (flag == "--stylize") {
         cfg.stylize = true;
     } else if (flag == "--no-stylize") {
@@ -354,12 +394,25 @@ FlagParseStatus parse_style_flag(const std::string& flag, CliArgCursor& cursor, 
         return from_parse_ok(cursor.need_non_empty_val(flag, cfg.region));
     }
     if (flag == "--bg-width") {
-        if (!cursor.parse_int(flag, cfg.bg_width)) return FlagParseStatus::Error;
-        cfg.bg_width_set = true;
-        return FlagParseStatus::Matched;
+        return from_parse_ok(cursor.parse_int(flag, cfg.bg_width));
     }
     if (flag == "--bg-every") {
         return from_parse_ok(cursor.parse_int(flag, cfg.bg_every));
+    }
+    if (flag == "--backdrop") {
+        return from_parse_ok(cursor.need_non_blank_val(flag, cfg.backdrop));
+    }
+    if (flag == "--backdrop-time") {
+        return from_parse_ok(cursor.parse_float(flag, cfg.backdrop_time));
+    }
+    if (flag == "--beauty") {
+        return from_parse_ok(cursor.parse_float(flag, cfg.beauty));
+    }
+    if (flag == "--beauty-detail") {
+        return from_parse_ok(cursor.parse_float(flag, cfg.beauty_detail));
+    }
+    if (flag == "--matting-model") {
+        return from_parse_ok(cursor.need_val(flag, cfg.matting_model));
     }
     return FlagParseStatus::NotMatched;
 }
@@ -448,7 +501,8 @@ void print_cli_help(const char* argv0) {
         << "\n"
         << "Quick start (OBS):\n"
         << "  1. Run:  " << prog << "\n"
-        << "  2. OBS -> Sources -> + -> Browser, URL  http://127.0.0.1:8788/camera\n"
+        << "  2. OBS -> Sources -> + -> Browser, URL  http://127.0.0.1:8788/camera/artstyle\n"
+        << "     (one URL per style, every setting as a URL parameter: see /camera/<style> below)\n"
         << "     (set Width/Height to your capture size, e.g. 1280x720)\n"
         << "  or use a Media Source with input  http://127.0.0.1:8788/video  (raw MJPEG)\n"
         << "  or a real camera device for any app:\n"
@@ -470,28 +524,49 @@ void print_cli_help(const char* argv0) {
         << "\n"
         << "Anime style:\n"
         << "      --list-styles             List available styles and exit\n"
-        << "      --style <name>            artstyle (default), anime, 3d, handdrawn, sketch, design,\n"
-        << "                                illustration, paint, or ghibli (optional full-frame style:\n"
-        << "                                not bundled, non-commercial weights; install it once with\n"
-        << "                                tools/convert/fetch_ghibli.sh)\n"
+        << "      --style <name>            artstyle (default), 3d, handdrawn, sketch, illustration\n"
+        << "                                or paint\n"
         << "      --region <face|eyes>      What the style replaces: face = the whole head (default),\n"
         << "                                eyes = only the eyes, colour-matched and pasted into the\n"
         << "                                untouched camera picture (no background model runs, so\n"
-        << "                                --background is ignored and it is faster). ghibli redraws\n"
-        << "                                the whole frame and ignores --region and --background\n"
+        << "                                --background is ignored and it is faster)\n"
         << "      --style-size <px>         Face crop size fed to the stylizer, 128..1024; 0 = model\n"
         << "                                default (288, paint: 384). The models are tuned for their\n"
         << "                                default; other sizes usually look worse (default: 0)\n"
         << "      --strength <0..1>         Blend of stylized vs. original pixels (default: 1.0)\n"
         << "      --background <mode>       Everything outside the face: stylized (redrawn by the\n"
-        << "                                style's full-frame model; styles without one keep the\n"
+        << "                                style's background model; styles without one keep the\n"
         << "                                camera image) or original (default: stylized)\n"
         << "      --bg-width <px>           Width the frame is scaled to for the background model,\n"
-        << "                                256..1280; smaller is faster and softer (default: 640;\n"
-        << "                                ghibli: 512, its look degrades above about 640)\n"
+        << "                                256..1280; smaller is faster and softer (default: 640)\n"
         << "      --bg-every <n>            Re-stylize the background every n-th frame, 1..10; higher\n"
         << "                                is faster but the background lags on motion (default: 1)\n"
         << "      --no-stylize              Start in passthrough (toggle live with 'o' or /api/control)\n"
+        << "\n"
+        << "Virtual background and face smoothing (applied to the camera picture BEFORE the\n"
+        << "style, so the style redraws the new background too; both also work with --no-stylize):\n"
+        << "      --list-backdrops          List the virtual backgrounds and exit\n"
+        << "      --backdrop <what>         What is put behind you instead of your room:\n"
+        << "                                  off          keep the real background (default)\n"
+        << "                                  blur[:n]     the real room, blurred (n = 0.1..4, default 1)\n"
+        << "                                  #rrggbb      one colour (also green, blue, black, white, gray)\n"
+        << "                                  <preset>     animated: aurora, sunset, sakura, starfield,\n"
+        << "                                               speedlines, bokeh, sky\n"
+        << "                                  <file.jpg>   a picture (command line only, never over HTTP)\n"
+        << "                                Not the same as --background: --backdrop replaces what is\n"
+        << "                                behind you, --background says whether the style also redraws\n"
+        << "                                whatever is behind you (your room or the backdrop)\n"
+        << "      --backdrop-time <s>       --image only: the moment of an animated backdrop that is\n"
+        << "                                drawn, 0..86400 s (default: 0; presets loop every 120 s)\n"
+        << "      --beauty <0..1>           Face smoothing: evens out skin while eyes, brows, lips, hair\n"
+        << "                                and beard stay sharp; 0 = off (default: 0). Clearest with\n"
+        << "                                --region eyes or --no-stylize\n"
+        << "      --beauty-detail <0..1>    Share of the finest skin texture that is kept; lower is\n"
+        << "                                smoother, 0 looks like porcelain (default: 0.35)\n"
+        << "      --matting-model <name>    Network that finds you in the picture: matting_large (soft\n"
+        << "                                hair and edges), pphumanseg (coarser, 3x cheaper on a CPU),\n"
+        << "                                or auto = matting_large on the GPU, pphumanseg with --cpu\n"
+        << "                                (default: auto)\n"
         << "\n"
         << "Face tracking:\n"
         << "      --face-model <name>       scrfd_2.5g_kps (default, fast) or scrfd_10g_kps (most accurate)\n"
@@ -520,10 +595,7 @@ void print_cli_help(const char* argv0) {
         << "Inference & runtime:\n"
         << "      --models-dir <dir>        Load .ncnn.param/.bin files from <dir> instead of the\n"
         << "                                models built into the binary (the DCT-Net blend mask\n"
-        << "                                dctnet_alpha_288.gray is optional there). Models that are\n"
-        << "                                not built in (ghibli) are searched in --models-dir,\n"
-        << "                                $ANIME_CAM_MODELS, ~/.local/share/anime-cam/models (or\n"
-        << "                                $XDG_DATA_HOME), $XDG_DATA_DIRS and <exe>/../share\n"
+        << "                                dctnet_alpha_288.gray is optional there)\n"
         << "      --cpu                     Force CPU inference (no Vulkan; much slower)\n"
         << "      --gpu <index>             Vulkan device index, 0..63 (default: -1 = ncnn default)\n"
         << "      --fp32                    Disable fp16 storage on the GPU (about 2x slower)\n"
@@ -537,31 +609,43 @@ void print_cli_help(const char* argv0) {
         << "  -h, --help                    Show this help and exit\n"
         << "\n"
         << "HTTP endpoints (http://<host>:<port>):\n"
-        << "  /camera                       Browser-source page (transparent background)\n"
+        << "  /camera/<style>               Browser-source page (transparent background) that switches\n"
+        << "                                to that style, e.g. /camera/artstyle. /camera keeps the\n"
+        << "                                current style. Every setting can be given in the URL:\n"
+        << "                                  /camera/3d?backdrop=sakura&beauty=0.5&strength=0.8\n"
+        << "                                  the POST /api/control parameters below, same names and\n"
+        << "                                  values (shared pipeline: the source loaded last wins)\n"
         << "                                  ?fit=contain  letterbox instead of fill/crop\n"
-        << "                                  ?mirror=1     flip horizontally in the page\n"
-        << "                                  ?debug=1      HUD: fps, stylize ms, face, style, region, backend\n"
+        << "                                  ?flip=1       flip horizontally in this page only\n"
+        << "                                  ?debug=1      HUD: fps, stylize ms, face, style, region,\n"
+        << "                                                backdrop, smoothing, backend and any URL\n"
+        << "                                                value that was ignored\n"
         << "                                Nothing is stylized while no viewer and no --loopback is\n"
         << "                                attached, so an idle anime-cam costs almost nothing\n"
+        << "  /help                         Ready-to-copy URL of every style and the parameter table\n"
         << "  /video                        MJPEG stream (aliases: /stream, /camera.mjpg)\n"
         << "  /snapshot.jpg                 Latest frame as a single JPEG (waits up to 5 s for one)\n"
-        << "  /api/status, /health          Static info: version, styles, regions, backend\n"
+        << "  /api/status, /health          Static info: version, styles, regions, backdrops, backend\n"
         << "  /api/state                    Latest telemetry as JSON\n"
         << "  /api/events                   Telemetry as Server-Sent Events\n"
         << "  POST /api/control             Live control, e.g.\n"
         << "                                  ?style=<name>&stylize=0|1&strength=<0..1>\n"
         << "                                  &mirror=0|1&background=<mode>&region=face|eyes\n"
+        << "                                  &backdrop=<off|blur|blur:n|preset|colour name|rrggbb>\n"
+        << "                                  &beauty=<0..1>&beauty_detail=<0..1>\n"
         << "\n"
         << "Keys on the /camera page (OBS: right-click the source -> Interact):\n"
         << "  s  next style      e  region face/eyes      o  stylize on/off      m  mirror\n"
-        << "  [ ]  strength -/+ 0.1\n"
+        << "  [ ]  strength -/+ 0.1     b  next backdrop      g  face smoothing off/0.3/0.6/1.0\n"
         << "\n"
         << "Examples:\n"
         << "  " << prog << " -d 0 --style handdrawn --strength 0.85\n"
         << "  " << prog << " -d brio --width 1920 --height 1080 --face-size 480\n"
         << "  " << prog << " --loopback 10 --no-server -q\n"
         << "  " << prog << " --image me.jpg --out me-anime.jpg --style 3d\n"
-        << "  " << prog << " -d 0 --style anime --region eyes\n"
+        << "  " << prog << " -d 0 --style artstyle --region eyes\n"
+        << "  " << prog << " --style 3d --backdrop sakura --beauty 0.5\n"
+        << "  " << prog << " --no-stylize --backdrop blur --beauty 0.6\n"
         << "  " << prog << " --test-source me.jpg --max-frames 300 -v\n"
         << "\n"
         << "Exit status:\n"
@@ -576,7 +660,9 @@ bool parse_cli_args(int argc, const char* const* argv, AppConfig& cfg, std::stri
         return false;
     }
 
-    cfg.threads = std::min(4, static_cast<int>(std::max(1u, std::thread::hardware_concurrency())));
+    // hardware_concurrency() may report 0 when it cannot tell.
+    constexpr int kDefaultMaxThreads = 4;
+    cfg.threads = std::min(kDefaultMaxThreads, static_cast<int>(std::max(1u, std::thread::hardware_concurrency())));
 
     CliArgCursor cursor(argc, argv, err);
     DeferredCliOptions deferred;
@@ -603,7 +689,7 @@ bool parse_cli_args(int argc, const char* const* argv, AppConfig& cfg, std::stri
         }
     }
 
-    if (cfg.list_devices || cfg.list_styles) {
+    if (cfg.list_devices || cfg.list_styles || cfg.list_backdrops) {
         return true;
     }
 
@@ -623,6 +709,9 @@ bool validate_app_config(AppConfig& cfg, std::string& err) {
         return false;
     }
     if (!validate_style_config(cfg, err)) {
+        return false;
+    }
+    if (!validate_prestage_config(cfg, err)) {
         return false;
     }
     if (!validate_and_normalize_face_config(cfg, err)) {

@@ -14,10 +14,14 @@ namespace {
 
 constexpr int kMaxThreads = 64;
 
+// Set on pool workers and, for the duration of a parallel region, on the thread
+// that started it: a parallel_for called from inside fn then runs inline instead
+// of re-entering the pool.
+thread_local bool tls_in_parallel_region = false;
+
 struct Job {
     void (*fn)(void*, int, int) = nullptr;
     void* ctx = nullptr;
-    int begin = 0;
     int end = 0;
     int chunk = 1;
     std::atomic<int64_t> next{0};
@@ -60,7 +64,6 @@ public:
         Job job;
         job.fn = fn;
         job.ctx = ctx;
-        job.begin = begin;
         job.end = end;
         job.chunk = (range + parts - 1) / parts;
         job.next.store(begin, std::memory_order_relaxed);
@@ -100,7 +103,7 @@ private:
     }
 
     void worker_loop() {
-        tls_in_worker = true;
+        tls_in_parallel_region = true;
         uint64_t seen = 0;
         std::unique_lock<std::mutex> lock(mu_);
         for (;;) {
@@ -118,22 +121,18 @@ private:
         }
     }
 
-public:
-    static thread_local bool tls_in_worker;
-
-private:
     std::mutex owner_mu_; // one parallel region at a time
-    std::mutex mu_;
-    std::condition_variable work_cv_;
-    std::condition_variable done_cv_;
     std::vector<std::thread> workers_; // detached; guarded by owner_mu_
-    Job* job_ = nullptr;
-    uint64_t generation_ = 0;
-    int open_slots_ = 0;
-    int active_ = 0;
-};
 
-thread_local bool Pool::tls_in_worker = false;
+    // Lock order: owner_mu_ (run() only), then mu_.
+    std::mutex mu_; // guards everything below
+    std::condition_variable work_cv_; // a new generation with open slots was published
+    std::condition_variable done_cv_; // active_ dropped to 0
+    Job* job_ = nullptr;      // lives on run()'s stack; valid while open_slots_ > 0 or active_ > 0
+    uint64_t generation_ = 0; // bumped per job, so a worker joins each job at most once
+    int open_slots_ = 0;      // workers the current job can still take
+    int active_ = 0;          // workers currently inside job_->run()
+};
 
 Pool& pool() {
     // Intentionally leaked: detached workers may still be parked on the
@@ -155,15 +154,14 @@ void parallel_run(int begin, int end, int threads, int grain, void (*fn)(void*, 
     if (end <= begin) {
         return;
     }
-    if (threads <= 1 || Pool::tls_in_worker) {
+    if (threads <= 1 || tls_in_parallel_region) {
         fn(ctx, begin, end);
         return;
     }
-    // Mark the caller too, so a nested parallel_for inside fn runs inline
-    // instead of re-entering the pool.
-    Pool::tls_in_worker = true;
+    // fn must not throw (see parallel_for), so the flag needs no scope guard.
+    tls_in_parallel_region = true;
     pool().run(begin, end, threads, grain, fn, ctx);
-    Pool::tls_in_worker = false;
+    tls_in_parallel_region = false;
 }
 
 } // namespace detail

@@ -13,6 +13,8 @@ namespace {
 
 constexpr int kProbeSide = 64;
 constexpr int kMaxSizeMultiple = 64;
+constexpr float kSignedUnitHalfRange = 127.5f; // SignedUnit: pixel 0..255 <-> -1..1
+constexpr float kWarmupGreyLevel = 127.0f;     // mid-grey pixel value used by warmup()
 
 std::string stem_from_param_path(const std::string& param_path) {
     std::string_view name(param_path);
@@ -77,7 +79,7 @@ struct Stylizer::Impl {
     bool run() {
         out.release();
         const NcnnOutputSlot slot{output_blob.c_str(), &out, true};
-        if (!extract_ncnn_outputs(net, input_blob.c_str(), in, &slot, 1)) {
+        if (!extract_ncnn_outputs(net, input_blob.c_str(), in, {&slot, 1})) {
             return false;
         }
         return is_unpacked_fp32_mat(out) && out.dims == 3 && out.d == 1 &&
@@ -138,10 +140,10 @@ bool Stylizer::begin_load(const StylizerSpec& spec, std::string& err) {
     impl_->output_blob = spec.output_blob;
     impl_->swap_rb = (spec.color == StylizerSpec::Color::BGR);
     if (spec.range == StylizerSpec::Range::SignedUnit) {
-        impl_->in_scale = 1.0f / 127.5f;
+        impl_->in_scale = 1.0f / kSignedUnitHalfRange;
         impl_->in_bias = -1.0f;
-        impl_->out_scale = 127.5f;
-        impl_->out_bias = 127.5f;
+        impl_->out_scale = kSignedUnitHalfRange;
+        impl_->out_bias = kSignedUnitHalfRange;
     } else {
         impl_->in_scale = 1.0f;
         impl_->in_bias = 0.0f;
@@ -162,10 +164,7 @@ bool Stylizer::finish_load(bool ok) {
     loaded_ = true;
     uses_vulkan_ = impl_->net.opt.use_vulkan_compute;
     uses_fp16_ = ncnn_net_uses_fp16(impl_->net);
-    backend_label_ = format_ncnn_backend_label(model_name_, impl_->net);
-    if (uses_vulkan_) {
-        backend_label_ += uses_fp16_ ? " fp16" : " fp32";
-    }
+    backend_label_ = format_ncnn_backend_label_with_precision(model_name_, impl_->net);
     return true;
 }
 
@@ -184,7 +183,7 @@ bool Stylizer::load(const std::string& param_path, const std::string& bin_path,
 
     const bool ok = load_ncnn_net_with_probe(
         impl_->net,
-        {"Stylizer", model_name_, options.use_vulkan, options.cpu_threads, options.gpu_index, options.fp16},
+        make_ncnn_load_config("Stylizer", model_name_, options),
         [&](std::string& attempt_err) {
             return load_ncnn_net_files(impl_->net, param_path, bin_path, "stylizer", attempt_err);
         },
@@ -204,11 +203,9 @@ bool Stylizer::load_from_memory(const EmbeddedModelData& model,
 
     const bool ok = load_ncnn_net_with_probe(
         impl_->net,
-        {"Stylizer", model_name_, options.use_vulkan, options.cpu_threads, options.gpu_index, options.fp16},
+        make_ncnn_load_config("Stylizer", model_name_, options),
         [&](std::string& attempt_err) {
-            return load_ncnn_net_memory(impl_->net,
-                                        reinterpret_cast<const char*>(model.param_data), model.param_size,
-                                        model.bin_data, model.bin_size, model_name_.c_str(), attempt_err);
+            return load_ncnn_net_memory(impl_->net, model, model_name_.c_str(), attempt_err);
         },
         [&]() { return probe_inference(); },
         err);
@@ -259,7 +256,7 @@ bool Stylizer::warmup(int width, int height, std::string& err) {
         err = "Stylizer " + model_name_ + ": out of memory for input tensor";
         return false;
     }
-    impl_->in.fill(impl_->in_bias + 127.0f * impl_->in_scale); // mid grey in network units
+    impl_->in.fill(impl_->in_bias + kWarmupGreyLevel * impl_->in_scale); // mid grey in network units
     const int passes = uses_vulkan_ ? kVulkanWarmupPasses : 1;
     for (int pass = 0; pass < passes; ++pass) {
         if (!impl_->run()) {

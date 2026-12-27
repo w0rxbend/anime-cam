@@ -3,6 +3,7 @@
 #include "capture/jpeg_file.hpp"
 #include "cli_runtime.hpp"
 #include "test_http_helpers.hpp"
+#include "test_helpers.hpp"
 #include "test_macros.hpp"
 
 #include <arpa/inet.h>
@@ -125,9 +126,7 @@ CmdResult run_binary(const std::string& bin_path, const std::vector<std::string>
     return res;
 }
 
-bool contains(const std::string& haystack, const std::string& needle) {
-    return haystack.find(needle) != std::string::npos;
-}
+using test_helpers::contains;
 
 // A live anime-cam child that is talked to over HTTP while it runs. stdout is
 // read until the banner is complete; stderr goes to a file.
@@ -200,12 +199,14 @@ struct LiveChild {
     }
 };
 
-// GET with a receive timeout long enough for a /snapshot.jpg that waits.
-std::string http_get(int port, const std::string& path) {
+// Sends one "Connection: close" request and reads the whole response, with a
+// receive timeout long enough for a /snapshot.jpg that waits.
+std::string http_exchange(int port, const std::string& method, const std::string& path,
+                          const std::string& extra_headers = "") {
     const int fd = test_http::connect_local(port, 20);
     CHECK(fd >= 0);
-    const std::string req = "GET " + path + " HTTP/1.1\r\nHost: 127.0.0.1:" + std::to_string(port) +
-                            "\r\nConnection: close\r\n\r\n";
+    const std::string req = method + " " + path + " HTTP/1.1\r\nHost: 127.0.0.1:" + std::to_string(port) +
+                            "\r\n" + extra_headers + "Connection: close\r\n\r\n";
     CHECK(::send(fd, req.data(), req.size(), MSG_NOSIGNAL) == static_cast<ssize_t>(req.size()));
     std::string resp;
     char buf[4096];
@@ -221,16 +222,20 @@ std::string http_get(int port, const std::string& path) {
     return resp;
 }
 
-// True when the optional ghibli model is installed where even the cleaned
-// environment of this test finds it (a system data directory).
-bool g_external_model_visible = false;
+std::string http_get(int port, const std::string& path) {
+    return http_exchange(port, "GET", path);
+}
 
-// A models directory that only holds the detector, the default style and anime.
+std::string http_post(int port, const std::string& path) {
+    return http_exchange(port, "POST", path, "Content-Length: 0\r\n");
+}
+
+// A models directory that only holds the detector, the default style and handdrawn.
 void link_models(const fs::path& dir, bool with_alpha_mask) {
     fs::create_directories(dir);
     std::vector<std::string> names = {"scrfd_2.5g_kps.ncnn.param", "scrfd_2.5g_kps.ncnn.bin",
-                                      "dctnet_anime_h.ncnn.param", "dctnet_anime_h.ncnn.bin",
-                                      "dctnet_anime_bg.ncnn.param", "dctnet_anime_bg.ncnn.bin",
+                                      "dctnet_handdrawn_h.ncnn.param", "dctnet_handdrawn_h.ncnn.bin",
+                                      "dctnet_handdrawn_bg.ncnn.param", "dctnet_handdrawn_bg.ncnn.bin",
                                       "dctnet_artstyle_h.ncnn.param", "dctnet_artstyle_h.ncnn.bin"};
     if (with_alpha_mask) {
         names.push_back("dctnet_alpha_288.gray");
@@ -361,49 +366,7 @@ void test_find_models_dir(const fs::path& tmp) {
     std::ofstream(root / "models" / "scrfd_2.5g_kps.ncnn.bin") << "x";
     CHECK(find_models_dir(nullptr, "", root / "bin" / "anime-cam") == (root / "models").string());
     CHECK(model_pair_exists(root / "models", "scrfd_2.5g_kps"));
-    CHECK(!model_pair_exists(root / "models", "dctnet_anime_h"));
-}
-
-// Where models that are not built in are looked for, in order.
-void test_model_search_dirs() {
-    using namespace acam;
-    using Dirs = std::vector<std::string>;
-    const fs::path exe = "/opt/acam/bin/anime-cam";
-    {
-        // Nothing set: the XDG defaults.
-        ModelSearchEnv env;
-        env.home = "/home/u";
-        CHECK(model_search_dirs("models", env, exe) ==
-              (Dirs{"models", "/home/u/.local/share/anime-cam/models", "/usr/local/share/anime-cam/models",
-                    "/usr/share/anime-cam/models", "/opt/acam/share/anime-cam/models"}));
-    }
-    {
-        // Everything set: --models-dir, $ANIME_CAM_MODELS, $XDG_DATA_HOME, each $XDG_DATA_DIRS, <exe>/../share.
-        ModelSearchEnv env;
-        env.anime_cam_models = "/env/models/";
-        env.xdg_data_home = "/xdg/home";
-        env.home = "/home/u";
-        env.xdg_data_dirs = "/a/share:/b/share/";
-        CHECK(model_search_dirs("/cli", env, exe) ==
-              (Dirs{"/cli", "/env/models", "/xdg/home/anime-cam/models", "/a/share/anime-cam/models",
-                    "/b/share/anime-cam/models", "/opt/acam/share/anime-cam/models"}));
-    }
-    {
-        // Relative XDG entries are ignored, empty ones skipped, duplicates dropped,
-        // and an unknown executable path adds nothing.
-        ModelSearchEnv env;
-        env.xdg_data_home = "relative/data";
-        env.home = "/home/u";
-        env.xdg_data_dirs = ":rel:/usr/share::/usr/share:/home/u/.local/share";
-        CHECK(model_search_dirs("/usr/share/anime-cam/models", env, fs::path()) ==
-              (Dirs{"/usr/share/anime-cam/models", "/home/u/.local/share/anime-cam/models"}));
-    }
-    {
-        // No HOME at all (a service): only the system directories.
-        const ModelSearchEnv env;
-        CHECK(model_search_dirs("", env, fs::path()) ==
-              (Dirs{"/usr/local/share/anime-cam/models", "/usr/share/anime-cam/models"}));
-    }
+    CHECK(!model_pair_exists(root / "models", "dctnet_handdrawn_h"));
 }
 
 void test_immediate_actions(const std::string& bin) {
@@ -434,17 +397,19 @@ void test_immediate_actions(const std::string& bin) {
     {
         const CmdResult r = run_binary(bin, {"--list-styles", "--models-dir", ANIMECAM_MODELS_DIR});
         expect_exit(r, 0);
-        for (const char* name : {"anime", "3d", "handdrawn", "sketch", "artstyle", "design", "illustration",
-                                 "paint", "ghibli"}) {
+        for (const char* name : {"3d", "handdrawn", "sketch", "artstyle", "illustration", "paint"}) {
             CHECK(contains(r.out, std::string("  ") + name + " "));
         }
+        // ... and nothing else: a style is one line indented by two spaces.
+        size_t listed = 0;
+        for (size_t at = r.out.find("\n  "); at != std::string::npos; at = r.out.find("\n  ", at + 1)) {
+            listed += r.out[at + 3] != ' ' ? 1 : 0;
+        }
+        CHECK(listed == 6);
         CHECK(contains(r.out, "(default)"));
         CHECK(contains(r.out, "Bold painted art-poster look (default)")); // artstyle
         CHECK(contains(r.out, "Regions (--region): face (default), eyes"));
-        // The environment of this test has no external models (see main()).
-        CHECK(g_external_model_visible ||
-              contains(r.out, "external: not installed \xE2\x80\x94 run tools/convert/fetch_ghibli.sh"));
-        CHECK(contains(r.out, "non-commercial"));
+        CHECK(!contains(r.out, "external"));
         CHECK(contains(r.out, "Apache-2.0"));
         CHECK(contains(r.out, "MIT"));
         CHECK(contains(r.out, "embedded: no"));
@@ -454,6 +419,25 @@ void test_immediate_actions(const std::string& bin) {
         const CmdResult r = run_binary(bin, {"--list-styles"});
         expect_exit(r, 0);
         CHECK(contains(r.out, "embedded: "));
+    }
+    {
+        const CmdResult r = run_binary(bin, {"--list-backdrops"});
+        expect_exit(r, 0);
+        for (const char* name : {"off", "blur", "aurora", "sunset", "sakura", "starfield", "speedlines", "bokeh",
+                                 "sky", "#rrggbb", "<file.jpg>"}) {
+            CHECK(contains(r.out, std::string("  ") + name + " "));
+        }
+        CHECK(contains(r.out, "(animated)"));
+        CHECK(contains(r.out, "command line only"));
+        // Says whether the two person-mask networks are part of the binary (the
+        // packaging audit reads this line).
+        CHECK(contains(r.out, "Person-mask networks (--matting-model): matting_large (embedded: "));
+        CHECK(contains(r.out, ", pphumanseg (embedded: "));
+        CHECK(r.err.empty());
+        // Both listings in one go.
+        const CmdResult both = run_binary(bin, {"--list-styles", "--list-backdrops"});
+        expect_exit(both, 0);
+        CHECK(contains(both.out, "Styles (--style") && contains(both.out, "Virtual backgrounds (--backdrop"));
     }
     {
         const CmdResult r = run_binary(bin, {"--list-devices"});
@@ -471,6 +455,13 @@ void test_bad_command_lines(const std::string& bin) {
         {"--background", "soft"},
         {"--region", "mouth"},
         {"--region"},
+        {"--backdrop"},
+        {"--backdrop", "no-such-backdrop"},
+        {"--backdrop", "#12345"},
+        {"--backdrop", "blur:9"},
+        {"--beauty", "2"},
+        {"--beauty-detail", "-1"},
+        {"--matting-model", "rvm"},
         {"--bg-width", "100"},
         {"--max-faces", "9"},
         {"--out", "x.jpg"},
@@ -486,9 +477,23 @@ void test_bad_command_lines(const std::string& bin) {
     }
     {
         const CmdResult r = run_binary(bin, {"--style", "no-such-style"});
-        CHECK(contains(r.err, "anime, 3d"));
+        expect_exit(r, 2);
+        CHECK(contains(r.err, "Error: unknown --style 'no-such-style' (available: 3d, handdrawn, "));
+    }
+    {
+        const CmdResult r = run_binary(bin, {"--backdrop", "no-such-backdrop"});
+        CHECK(contains(r.err, "--backdrop: unknown backdrop 'no-such-backdrop'"));
+        CHECK(contains(r.err, "sakura"));
     }
     // Runtime failures are exit 1.
+    {
+        // A backdrop picture that is not there (or not a JPEG).
+        const CmdResult r = run_binary(bin, {"--cpu", "--image", std::string(ANIMECAM_MODELS_DIR) + "/test.jpg",
+                                             "--out", "/tmp/x.jpg", "--backdrop", "/nonexistent/room.jpg"});
+        expect_exit(r, 1);
+        CHECK(contains(r.err, "Error: --backdrop: "));
+        CHECK(contains(r.err, "JPEG"));
+    }
     {
         const CmdResult r = run_binary(bin, {"--cpu", "--image", "/nonexistent/in.jpg", "--out", "/tmp/x.jpg"});
         expect_exit(r, 1);
@@ -513,8 +518,8 @@ void test_image_mode(const std::string& bin, const fs::path& tmp) {
     std::string err;
     CHECK(acam::load_jpeg_file(input, src, err));
 
-    acam::FrameRGB anime;
-    for (const char* style : {"anime", "sketch"}) {
+    acam::FrameRGB handdrawn;
+    for (const char* style : {"handdrawn", "sketch"}) {
         const fs::path out = tmp / (std::string("out-") + style + ".jpg");
         const CmdResult r = run_binary(bin, {"--cpu", "--image", input, "--out", out.string(), "--style", style});
         expect_exit(r, 0);
@@ -526,10 +531,10 @@ void test_image_mode(const std::string& bin, const fs::path& tmp) {
         CHECK(acam::load_jpeg_file(out.string(), got, err));
         CHECK(got.width == src.width && got.height == src.height);
         CHECK(mean_abs_diff(got, src) > 3.0);
-        if (std::string(style) == "anime") {
-            anime = got;
+        if (std::string(style) == "handdrawn") {
+            handdrawn = got;
         } else {
-            CHECK(mean_abs_diff(got, anime) > 3.0); // different styles really differ
+            CHECK(mean_abs_diff(got, handdrawn) > 3.0); // different styles really differ
         }
     }
 
@@ -547,7 +552,7 @@ void test_image_mode(const std::string& bin, const fs::path& tmp) {
         CHECK(got.width == src.width && got.height == src.height);
         const double d = mean_abs_diff(got, src);
         CHECK(d > 0.2);
-        CHECK(d < mean_abs_diff(anime, src));
+        CHECK(d < mean_abs_diff(handdrawn, src));
     }
     // The default style is artstyle.
     {
@@ -559,7 +564,7 @@ void test_image_mode(const std::string& bin, const fs::path& tmp) {
     // Eyes only: the head model runs, but only the eyes change; no background model.
     {
         const fs::path out = tmp / "out-eyes.jpg";
-        const CmdResult r = run_binary(bin, {"--cpu", "--image", input, "--out", out.string(), "--style", "anime",
+        const CmdResult r = run_binary(bin, {"--cpu", "--image", input, "--out", out.string(), "--style", "handdrawn",
                                              "--region", "eyes", "--jpeg-quality", "97"});
         expect_exit(r, 0);
         CHECK(contains(r.out, "faces 1, region eyes, background original"));
@@ -569,7 +574,54 @@ void test_image_mode(const std::string& bin, const fs::path& tmp) {
         const double d = mean_abs_diff(got, src);
         CHECK(d > 0.02);                              // something changed ...
         CHECK(d < 2.0);                               // ... but only a small part of the picture
-        CHECK(d < mean_abs_diff(anime, src) * 0.25);
+        CHECK(d < mean_abs_diff(handdrawn, src) * 0.25);
+    }
+    // Virtual background without a style: the corner of the photo becomes the
+    // backdrop colour, the face stays as it was.
+    {
+        const fs::path out = tmp / "out-backdrop.jpg";
+        const CmdResult r = run_binary(bin, {"--cpu", "--image", input, "--out", out.string(), "--no-stylize",
+                                             "--backdrop", "#00ff00", "--beauty", "0.6", "--jpeg-quality", "97"});
+        expect_exit(r, 0);
+        CHECK(contains(r.out, "style off, backdrop #00ff00, smoothed faces 1)"));
+        CHECK(!contains(r.out, "region face"));
+        acam::FrameRGB got;
+        CHECK(acam::load_jpeg_file(out.string(), got, err));
+        CHECK(got.width == src.width && got.height == src.height);
+        const uint8_t* corner = got.data.data() + (static_cast<size_t>(8) * got.width + 8) * 3;
+        CHECK(corner[1] > 200 && corner[0] < 60 && corner[2] < 60);
+        const size_t face = (static_cast<size_t>(200) * got.width + 330) * 3;
+        CHECK(std::abs(got.data[face] - src.data[face]) < 30);
+    }
+    // ... and under a style, with an animated backdrop at a chosen moment and
+    // both matting models. The image-file backdrop is the passthrough output.
+    {
+        const fs::path first = tmp / "out-backdrop-t0.jpg";
+        const fs::path later = tmp / "out-backdrop-t30.jpg";
+        const CmdResult a = run_binary(bin, {"--cpu", "--image", input, "--out", first.string(), "--style", "handdrawn",
+                                             "--backdrop", "aurora", "--bg-width", "256", "-v"});
+        expect_exit(a, 0);
+        CHECK(contains(a.out, "faces 1, region face, background stylized, backdrop aurora"));
+        CHECK(contains(a.out, "Matting  : pphumanseg")); // auto on the CPU
+        const CmdResult b = run_binary(bin, {"--cpu", "--image", input, "--out", later.string(), "--style", "handdrawn",
+                                             "--backdrop", "aurora", "--bg-width", "256", "--backdrop-time", "30",
+                                             "--matting-model", "matting_large", "-v"});
+        expect_exit(b, 0);
+        CHECK(contains(b.out, "Matting  : matting_large"));
+        acam::FrameRGB got_a;
+        acam::FrameRGB got_b;
+        CHECK(acam::load_jpeg_file(first.string(), got_a, err));
+        CHECK(acam::load_jpeg_file(later.string(), got_b, err));
+        CHECK(mean_abs_diff(got_a, got_b) > 0.5);
+        CHECK(mean_abs_diff(got_a, src) > 10.0);
+
+        const fs::path room = tmp / "out-passthrough-room.jpg";
+        expect_exit(run_binary(bin, {"--cpu", "--image", input, "--out", room.string(), "--no-stylize"}), 0);
+        const fs::path out = tmp / "out-backdrop-image.jpg";
+        const CmdResult r = run_binary(bin, {"--cpu", "--image", input, "--out", out.string(), "--no-stylize",
+                                             "--backdrop", room.string()});
+        expect_exit(r, 0);
+        CHECK(contains(r.out, "backdrop " + room.string()));
     }
     // Passthrough.
     {
@@ -612,7 +664,7 @@ void test_partial_models_dir(const std::string& bin, const fs::path& tmp) {
     // Live: /api/status only offers the styles that can be loaded, and a
     // snapshot works without any viewer attached.
     {
-        const fs::path dir = tmp / "models-anime-only";
+        const fs::path dir = tmp / "models-handdrawn-only";
         link_models(dir, true);
         const int port = ephemeral_port();
         LiveChild child(bin, {"--cpu", "--test-source", input, "--port", std::to_string(port), "--width", "320",
@@ -621,7 +673,7 @@ void test_partial_models_dir(const std::string& bin, const fs::path& tmp) {
                         tmp / "live-stderr.txt");
         const std::string status = http_get(port, "/api/status");
         CHECK(contains(status, "200 OK"));
-        CHECK(contains(status, "\"styles\":[\"anime\",\"artstyle\"],"));
+        CHECK(contains(status, "\"styles\":[\"handdrawn\",\"artstyle\"],"));
         CHECK(contains(status, "\"regions\":[\"face\",\"eyes\"],"));
         CHECK(contains(status, "\"style_info\":[")); // the full registry is still described
 
@@ -633,31 +685,6 @@ void test_partial_models_dir(const std::string& bin, const fs::path& tmp) {
         child.stop();
         CHECK(contains(child.out, "Processed "));
     }
-}
-
-std::string http_post(int port, const std::string& path) {
-    const int fd = test_http::connect_local(port, 20);
-    CHECK(fd >= 0);
-    const std::string req = "POST " + path + " HTTP/1.1\r\nHost: 127.0.0.1:" + std::to_string(port) +
-                            "\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-    CHECK(::send(fd, req.data(), req.size(), MSG_NOSIGNAL) == static_cast<ssize_t>(req.size()));
-    std::string resp;
-    char buf[4096];
-    for (;;) {
-        const ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
-        if (n > 0) {
-            resp.append(buf, static_cast<size_t>(n));
-        } else if (n == 0 || errno != EINTR) {
-            break;
-        }
-    }
-    ::close(fd);
-    return resp;
-}
-
-std::string read_file(const fs::path& path) {
-    std::ifstream in(path, std::ios::binary);
-    return std::string(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
 }
 
 // Polls /api/state until it contains `needle` (or ~20 s passed).
@@ -677,10 +704,10 @@ void test_live_region(const std::string& bin, const fs::path& tmp) {
     const int port = ephemeral_port();
     const fs::path err_file = tmp / "live-region-stderr.txt";
     LiveChild child(bin, {"--cpu", "--test-source", input, "--port", std::to_string(port), "--width", "320",
-                          "--height", "240", "--bg-width", "256", "--fps", "15", "--style", "anime", "--region",
+                          "--height", "240", "--bg-width", "256", "--fps", "15", "--style", "handdrawn", "--region",
                           "eyes"},
                     err_file);
-    CHECK(contains(child.out, "Style    : anime (region eyes, background original"));
+    CHECK(contains(child.out, "Style    : handdrawn (region eyes, background original"));
     CHECK(contains(http_get(port, "/api/status"), "\"regions\":[\"face\",\"eyes\"]"));
     CHECK(contains(http_get(port, "/snapshot.jpg"), "200 OK"));
     CHECK(wait_for_state(port, "\"region\":\"eyes\""));
@@ -695,105 +722,120 @@ void test_live_region(const std::string& bin, const fs::path& tmp) {
     CHECK(wait_for_state(port, "\"region\":\"eyes\""));
     CHECK(contains(http_get(port, "/snapshot.jpg"), "200 OK"));
     child.stop();
-    CHECK(contains(read_file(err_file), "ignored unknown region 'mouth' (face or eyes)"));
+    CHECK(contains(read_file_all(err_file), "ignored unknown region 'mouth' (face or eyes)"));
 }
 
-// The optional external style on a machine that does not have it.
-void test_external_style_missing(const std::string& bin, const fs::path& tmp) {
-    if (g_external_model_visible) {
-        std::cout << "main_cli_test: ghibli model installed system-wide, skipping the not-installed tests\n";
-        return;
-    }
+// Virtual background and face smoothing: CLI start values, live control, telemetry.
+void test_live_backdrop(const std::string& bin, const fs::path& tmp) {
     const std::string input = std::string(ANIMECAM_MODELS_DIR) + "/test.jpg";
+    const int port = ephemeral_port();
+    const fs::path err_file = tmp / "live-backdrop-stderr.txt";
+    LiveChild child(bin, {"--cpu", "--test-source", input, "--port", std::to_string(port), "--width", "320",
+                          "--height", "240", "--bg-width", "256", "--fps", "15", "--no-stylize", "--backdrop",
+                          "sakura", "--beauty", "0.5"},
+                    err_file);
+    CHECK(contains(child.out, "Pre-style: backdrop sakura, face smoothing 0.5"));
+    const std::string status = http_get(port, "/api/status");
+    CHECK(contains(status, "\"backdrops\":[\"none\",\"blur\",\"aurora\",\"sunset\",\"sakura\",\"starfield\","
+                           "\"speedlines\",\"bokeh\",\"sky\"],"));
+    CHECK(contains(status, "\"matting\":\"pphumanseg"));
+    CHECK(contains(http_get(port, "/snapshot.jpg"), "200 OK"));
+    CHECK(wait_for_state(port, "\"backdrop\":\"sakura\""));
+    CHECK(wait_for_state(port, "\"beauty\":0.5"));
+    CHECK(contains(http_get(port, "/api/state"), "\"stylize\":false"));
+    CHECK(contains(http_get(port, "/api/state"), "\"backdrop_only\":false"));
+
+    CHECK(contains(http_post(port, "/api/control?backdrop=%23102030&beauty=0"), "204 No Content"));
+    CHECK(wait_for_state(port, "\"backdrop\":\"#102030\""));
+    // The form for hand-written URLs: hex digits without the '#'.
+    CHECK(contains(http_post(port, "/api/control?backdrop=ff8800"), "204 No Content"));
+    CHECK(wait_for_state(port, "\"backdrop\":\"#ff8800\""));
+    CHECK(contains(http_get(port, "/api/state"), "\"rejected\":0,\"rejected_note\":\"\""));
+    CHECK(wait_for_state(port, "\"beauty\":0.00"));
+    CHECK(contains(http_post(port, "/api/control?backdrop=blur:2&stylize=1"), "204 No Content"));
+    CHECK(wait_for_state(port, "\"backdrop\":\"blur:2\""));
+    CHECK(wait_for_state(port, "\"stylize\":true"));
+    CHECK(contains(http_get(port, "/snapshot.jpg"), "200 OK"));
+    // A file is refused by the HTTP layer; an unknown name and "image" (no
+    // picture was given) by the pipeline, with a warning.
+    CHECK(contains(http_post(port, "/api/control?backdrop=/etc/passwd"), "400 Bad Request"));
+    CHECK(contains(http_post(port, "/api/control?backdrop=room.jpg"), "400 Bad Request"));
+    CHECK(contains(http_post(port, "/api/control?backdrop=nonsense"), "204 No Content"));
+    ::usleep(500 * 1000);
+    CHECK(contains(http_post(port, "/api/control?backdrop=image"), "204 No Content"));
+    ::usleep(500 * 1000);
+    CHECK(contains(http_get(port, "/api/state"), "\"backdrop\":\"blur:2\""));
+    // What the pipeline ignored is in the telemetry, for the debug HUD of the camera page.
+    CHECK(wait_for_state(port, "\"rejected\":2,\"rejected_note\":\"ignored backdrop request: no image "
+                               "backdrop was given on the command line (--backdrop <file.jpg>)\""));
+    CHECK(contains(http_post(port, "/api/control?backdrop=off"), "204 No Content"));
+    CHECK(wait_for_state(port, "\"backdrop\":\"none\""));
+    CHECK(contains(http_get(port, "/snapshot.jpg"), "200 OK"));
+    child.stop();
+    const std::string errors = read_file_all(err_file);
+    CHECK(contains(errors, "ignored backdrop request: unknown backdrop 'nonsense'"));
+    CHECK(contains(errors, "ignored backdrop request: no image backdrop was given"));
+    CHECK(contains(child.out, "Average per processed frame: detect "));
+}
+
+// A name that is not in the registry is rejected the same way in every mode:
+// on the command line with exit status 2, over HTTP with a warning.
+void test_unknown_style(const std::string& bin, const fs::path& tmp) {
+    const std::string input = std::string(ANIMECAM_MODELS_DIR) + "/test.jpg";
+    const std::string all = "3d, handdrawn, sketch, artstyle, illustration, paint";
     for (const bool image : {true, false}) {
         const CmdResult r =
             image ? run_binary(bin, {"--cpu", "--image", input, "--out", (tmp / "never.jpg").string(), "--style",
-                                     "ghibli"})
-                  : run_binary(bin, {"--cpu", "--test-source", input, "--style", "ghibli", "--port",
+                                     "no-such-style"})
+                  : run_binary(bin, {"--cpu", "--test-source", input, "--style", "no-such-style", "--port",
                                      std::to_string(ephemeral_port())});
-        expect_exit(r, 1);
-        CHECK(contains(r.err, "Error: style 'ghibli' needs an external model that is not installed"));
-        CHECK(contains(r.err, "run tools/convert/fetch_ghibli.sh"));
-        CHECK(contains(r.err, "agv3_ghibli_c1.ncnn.param/.bin"));
+        expect_exit(r, 2);
+        CHECK(r.err == "Error: unknown --style 'no-such-style' (available: " + all + ")\n");
         CHECK(r.out.empty());
         CHECK(!fs::exists(tmp / "never.jpg"));
     }
-    // Live: not offered by /api/status; a request for it is ignored with a warning.
+    // Live: /api/status offers exactly the registry; a request for anything else
+    // is ignored with a warning.
     const int port = ephemeral_port();
-    const fs::path err_file = tmp / "live-ghibli-missing-stderr.txt";
+    const fs::path err_file = tmp / "live-unknown-style-stderr.txt";
     LiveChild child(bin, {"--cpu", "--test-source", input, "--port", std::to_string(port), "--width", "320",
-                          "--height", "240", "--bg-width", "256", "--fps", "15", "--style", "anime"},
+                          "--height", "240", "--bg-width", "256", "--fps", "15", "--style", "handdrawn"},
                     err_file);
     const std::string status = http_get(port, "/api/status");
-    const size_t styles_at = status.find("\"styles\":[");
-    CHECK(styles_at != std::string::npos);
-    const std::string offered = status.substr(styles_at, status.find(']', styles_at) - styles_at);
-    CHECK(contains(offered, "\"artstyle\"") && !contains(offered, "ghibli"));
-    CHECK(contains(status, "\"name\":\"ghibli\"")); // still described in style_info
-    CHECK(contains(http_post(port, "/api/control?style=ghibli"), "204 No Content"));
+    CHECK(contains(status, "\"styles\":[\"3d\",\"handdrawn\",\"sketch\",\"artstyle\",\"illustration\",\"paint\"],"));
+    CHECK(contains(status, "\"embedded_models\":"));
+    // One browser-source address per style: listed in /api/status and in the banner, served
+    // for the registry names only.
+    CHECK(contains(status, "\"camera_urls\":{\"3d\":\"/camera/3d\",\"handdrawn\":\"/camera/handdrawn\","
+                           "\"sketch\":\"/camera/sketch\",\"artstyle\":\"/camera/artstyle\","
+                           "\"illustration\":\"/camera/illustration\",\"paint\":\"/camera/paint\"},"));
+    CHECK(contains(status, "\"instance\":\""));
+    const std::string base = "http://127.0.0.1:" + std::to_string(port) + "/";
+    CHECK(contains(child.out, "OBS Browser Source : " + base + "camera/<style>   e.g. " + base +
+                                  "camera/handdrawn?backdrop=sakura&beauty=0.5\n"));
+    CHECK(contains(child.out, "styles: " + all + "; " + base + "camera keeps the current one\n"));
+    CHECK(contains(child.out, "listed at " + base + "help\n"));
+    for (const char* name : {"3d", "handdrawn", "sketch", "artstyle", "illustration", "paint"}) {
+        const std::string page = http_get(port, "/camera/" + std::string(name) + "?backdrop=sakura&debug=1");
+        CHECK(contains(page, "200 OK") && contains(page, "const CONTROL_KEYS = ["));
+    }
+    for (const char* removed : {"anime", "design", "ghibli", "no-such-style", "Artstyle", "3d/", ""}) {
+        CHECK(contains(http_get(port, "/camera/" + std::string(removed)), "404 Not Found"));
+    }
+    CHECK(contains(http_get(port, "/help"), "One address per style"));
+    // Opening a page changes nothing by itself: the style is still the one of the command line.
+    CHECK(wait_for_state(port, "\"style\":\"handdrawn\""));
+    CHECK(contains(http_get(port, "/api/state"), "\"rejected\":0,"));
+    CHECK(contains(http_post(port, "/api/control?style=no-such-style"), "204 No Content"));
     CHECK(contains(http_get(port, "/snapshot.jpg"), "200 OK"));
-    CHECK(wait_for_state(port, "\"style\":\"anime\",\"active_style\":\"anime\""));
+    CHECK(wait_for_state(port, "\"style\":\"handdrawn\",\"active_style\":\"handdrawn\""));
+    CHECK(wait_for_state(port, "\"rejected\":1,\"rejected_note\":\"ignored unknown style 'no-such-style' "
+                               "(available: " + all + ")\""));
+    // Two instances never share the "instance" token (a page re-sends its URL settings when
+    // it changes); within one run it is stable.
+    CHECK(http_get(port, "/api/status") == status);
     child.stop();
-    const std::string log = read_file(err_file);
-    CHECK(contains(log, "ignored style request: style 'ghibli' needs an external model"));
-    CHECK(contains(log, "fetch_ghibli.sh"));
-}
-
-// ... and on a machine that has it (skipped when it is not installed).
-void test_external_style_installed(const std::string& bin, const fs::path& tmp, const std::string& ghibli_dir) {
-    if (ghibli_dir.empty()) {
-        std::cout << "main_cli_test: ghibli model not installed, skipping its tests\n";
-        return;
-    }
-    const std::string input = std::string(ANIMECAM_MODELS_DIR) + "/test.jpg";
-    CHECK(::setenv("ANIME_CAM_MODELS", ghibli_dir.c_str(), 1) == 0);
-    {
-        const CmdResult r = run_binary(bin, {"--list-styles"});
-        expect_exit(r, 0);
-        CHECK(contains(r.out, "external: installed (" + ghibli_dir + ")"));
-        CHECK(!contains(r.out, "not installed"));
-    }
-    acam::FrameRGB src;
-    std::string err;
-    CHECK(acam::load_jpeg_file(input, src, err));
-    {
-        // --region and --background do not apply to a full-frame style.
-        const fs::path out = tmp / "out-ghibli.jpg";
-        const CmdResult r = run_binary(bin, {"--cpu", "--image", input, "--out", out.string(), "--style", "ghibli",
-                                             "--region", "eyes", "--background", "original", "--bg-width", "256"});
-        expect_exit(r, 0);
-        CHECK(contains(r.out, "style ghibli, whole frame"));
-        CHECK(r.err.empty()); // in particular no "no face found"
-        acam::FrameRGB got;
-        CHECK(acam::load_jpeg_file(out.string(), got, err));
-        CHECK(got.width == src.width && got.height == src.height);
-        CHECK(mean_abs_diff(got, src) > 3.0);
-    }
-    {
-        // Live: offered, and reachable from a face style and back.
-        const int port = ephemeral_port();
-        LiveChild child(bin, {"--cpu", "--test-source", input, "--port", std::to_string(port), "--width", "320",
-                              "--height", "240", "--bg-width", "256", "--fps", "15", "--style", "anime"},
-                        tmp / "live-ghibli-stderr.txt");
-        CHECK(contains(http_get(port, "/api/status"), "\"ghibli\"],"));
-        CHECK(contains(http_get(port, "/snapshot.jpg"), "200 OK"));
-        CHECK(contains(http_post(port, "/api/control?style=ghibli"), "204 No Content"));
-        bool switched = false;
-        for (int i = 0; i < 60 && !switched; ++i) {
-            CHECK(contains(http_get(port, "/snapshot.jpg"), "200 OK")); // frames drive the style loader
-            switched = contains(http_get(port, "/api/state"), "\"active_style\":\"ghibli\"");
-        }
-        CHECK(switched);
-        CHECK(contains(http_post(port, "/api/control?style=anime&region=eyes"), "204 No Content"));
-        switched = false;
-        for (int i = 0; i < 60 && !switched; ++i) {
-            CHECK(contains(http_get(port, "/snapshot.jpg"), "200 OK"));
-            switched = contains(http_get(port, "/api/state"), "\"active_style\":\"anime\"");
-        }
-        CHECK(switched);
-        child.stop();
-    }
-    CHECK(::unsetenv("ANIME_CAM_MODELS") == 0);
+    CHECK(contains(read_file_all(err_file), "ignored unknown style 'no-such-style' (available: " + all + ")"));
 }
 
 void test_live_test_source(const std::string& bin) {
@@ -806,7 +848,7 @@ void test_live_test_source(const std::string& bin) {
         CHECK(contains(r.out, "camera"));
         CHECK(!contains(r.out, "//camera"));
         CHECK(contains(r.out, "Processed 5 frames"));
-        CHECK(contains(r.out, "Average per stylized frame"));
+        CHECK(contains(r.out, "Average per processed frame"));
     }
     // Clean, quick stop on SIGINT / SIGTERM once the banner is out.
     for (const int sig : {SIGINT, SIGTERM}) {
@@ -832,41 +874,15 @@ int main(int argc, char** argv) {
     fs::remove_all(tmp, ec);
     fs::create_directories(tmp);
 
-    // Where the optional external model really is (if anywhere), before the
-    // environment is pointed at empty directories so that every other test
-    // behaves like on a machine without it.
-    std::string ghibli_dir;
-    for (const std::string& dir :
-         acam::model_search_dirs("", acam::model_search_env_from_process(), fs::path())) {
-        if (ghibli_dir.empty() && acam::model_pair_exists(dir, "agv3_ghibli_c1")) {
-            ghibli_dir = fs::absolute(dir).string();
-        }
-    }
-    const fs::path empty_home = tmp / "empty-home";
-    fs::create_directories(empty_home / "data");
-    CHECK(::setenv("HOME", empty_home.c_str(), 1) == 0);
-    CHECK(::setenv("XDG_DATA_HOME", (empty_home / "data").c_str(), 1) == 0);
-    CHECK(::unsetenv("ANIME_CAM_MODELS") == 0);
-    // $XDG_DATA_DIRS is left alone (the Vulkan loader finds its drivers through
-    // it), so a system-wide install is still visible: nothing can be said about
-    // a machine without the model then.
-    for (const std::string& dir :
-         acam::model_search_dirs("", acam::model_search_env_from_process(), fs::path(bin))) {
-        if (acam::model_pair_exists(dir, "agv3_ghibli_c1")) {
-            g_external_model_visible = true;
-        }
-    }
-
     test_device_selection_seam();
     test_find_models_dir(tmp);
-    test_model_search_dirs();
     test_immediate_actions(bin);
     test_bad_command_lines(bin);
     test_image_mode(bin, tmp);
     test_partial_models_dir(bin, tmp);
     test_live_region(bin, tmp);
-    test_external_style_missing(bin, tmp);
-    test_external_style_installed(bin, tmp, ghibli_dir);
+    test_live_backdrop(bin, tmp);
+    test_unknown_style(bin, tmp);
     test_live_test_source(bin);
 
     fs::remove_all(tmp, ec);

@@ -1,5 +1,6 @@
 #include "capture/jpeg_file.hpp"
 
+#include "capture/capture_internal.hpp"
 #include "capture/jpeg_encoder.hpp"
 
 #include <cerrno>
@@ -7,7 +8,6 @@
 #include <fcntl.h>
 #include <new>
 #include <sys/stat.h>
-#include <system_error>
 #include <unistd.h>
 #include <vector>
 
@@ -15,22 +15,27 @@ namespace acam {
 
 namespace {
 
+using namespace capture_detail;
+
 constexpr off_t kMaxJpegFileBytes = 64 * 1024 * 1024; // 64 MiB
+constexpr mode_t kJpegFileMode = 0644;
 
-struct FdGuard {
-    int fd = -1;
-    explicit FdGuard(int f) : fd(f) {}
-    ~FdGuard() {
-        if (fd >= 0) {
-            ::close(fd);
+// Writes all of `data`, retrying on EINTR. Returns 0 on success, else the errno of the
+// failed write (EIO when write() makes no progress).
+int write_all(int fd, const uint8_t* data, size_t size) {
+    size_t total = 0;
+    while (total < size) {
+        const ssize_t n = ::write(fd, data + total, size - total);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return errno;
         }
+        if (n == 0) {
+            return EIO;
+        }
+        total += static_cast<size_t>(n);
     }
-    FdGuard(const FdGuard&) = delete;
-    FdGuard& operator=(const FdGuard&) = delete;
-};
-
-std::string format_errno(int err_no) {
-    return std::generic_category().message(err_no);
+    return 0;
 }
 
 } // namespace
@@ -107,40 +112,25 @@ bool save_jpeg_file(const std::string& path, const FrameRGB& frame, int quality,
         return false;
     }
 
-    int raw_fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOCTTY, 0644);
+    const int raw_fd =
+        ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOCTTY, kJpegFileMode);
     if (raw_fd < 0) {
         const int err_no = errno;
         err = "Failed to open JPEG output file: " + path + " (" + format_errno(err_no) + ")";
         return false;
     }
 
-    bool ok = true;
-    int write_errno = 0;
-    size_t total = 0;
-    while (total < jpeg.size()) {
-        const ssize_t n = ::write(raw_fd, jpeg.data() + total, jpeg.size() - total);
-        if (n < 0) {
-            if (errno == EINTR) continue;
-            write_errno = errno;
-            ok = false;
-            break;
-        }
-        if (n == 0) {
-            write_errno = EIO;
-            ok = false;
-            break;
-        }
-        total += static_cast<size_t>(n);
-    }
-    // close() can report deferred write errors (e.g. ENOSPC on network filesystems).
-    if (::close(raw_fd) != 0 && ok) {
+    // The descriptor is closed by hand (no FdGuard) because the result of close() matters:
+    // it can report deferred write errors (e.g. ENOSPC on network filesystems).
+    int write_errno = write_all(raw_fd, jpeg.data(), jpeg.size());
+    if (::close(raw_fd) != 0 && write_errno == 0) {
         write_errno = errno;
-        ok = false;
     }
-    if (!ok) {
+    if (write_errno != 0) {
+        // Remove the partial file; best effort, the write error is what gets reported.
         struct stat st{};
         if (::lstat(path.c_str(), &st) == 0 && S_ISREG(st.st_mode)) {
-            ::unlink(path.c_str());
+            (void)::unlink(path.c_str());
         }
         err = "Failed to write JPEG output file: " + path + " (" + format_errno(write_errno) + ")";
         return false;

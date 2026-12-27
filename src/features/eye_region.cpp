@@ -9,6 +9,10 @@ namespace acam {
 namespace {
 
 constexpr int kMaxCrop = 8192;
+// Limits shared by the two timestamp-driven filters (colour match, visibility).
+constexpr int64_t kMaxTimeConstantMs = 60'000;
+constexpr int64_t kMinResetGapMs = 1;
+constexpr int64_t kMaxResetGapMs = 3'600'000;
 
 bool finite(Vec2 p) {
     return std::isfinite(p.x) && std::isfinite(p.y);
@@ -40,6 +44,12 @@ double ema_alpha(int64_t dt_ms, int64_t tau_ms) {
         return 0.0;
     }
     return 1.0 - std::exp(-static_cast<double>(dt_ms) / static_cast<double>(tau_ms));
+}
+
+// Whether a timestamp-driven filter that last stepped at last_ms starts over at
+// now_ms: first step, clock went backwards, or a gap longer than reset_gap_ms.
+bool filter_restarts(bool has_time, int64_t last_ms, int64_t now_ms, int64_t reset_gap_ms) {
+    return !has_time || now_ms < last_ms || now_ms - last_ms > reset_gap_ms;
 }
 
 void render_eye(int size, Vec2 centre, double rx, double ry, double feather, std::vector<uint8_t>& plane,
@@ -135,8 +145,8 @@ EyeColorMatchConfig sanitize(const EyeColorMatchConfig& in) {
         c.ring_hi = def.ring_hi;
     }
     c.min_ring_pixels = std::max(c.min_ring_pixels, 1);
-    c.time_constant_ms = std::clamp<int64_t>(c.time_constant_ms, 0, 60'000);
-    c.reset_gap_ms = std::clamp<int64_t>(c.reset_gap_ms, 1, 3'600'000);
+    c.time_constant_ms = std::clamp<int64_t>(c.time_constant_ms, 0, kMaxTimeConstantMs);
+    c.reset_gap_ms = std::clamp<int64_t>(c.reset_gap_ms, kMinResetGapMs, kMaxResetGapMs);
     c.jump = std::isfinite(c.jump) ? std::max(c.jump, 0.0f) : def.jump;
     c.max_offset = pick(c.max_offset, def.max_offset, 0.0f, 255.0f);
     if (c.mode != EyeColorMatchConfig::Mode::Offset && c.mode != EyeColorMatchConfig::Mode::Gain) {
@@ -182,8 +192,7 @@ float EyePoints::distance() const {
 }
 
 EyePoints template_eye_points(const CropSpec& spec) {
-    const Landmarks5 ref = spec.kind == StyleInfo::Crop::Ffhq ? ffhq_reference_points(spec.size, spec.scale)
-                                                             : dctnet_reference_points(spec.size, spec.scale);
+    const Landmarks5 ref = crop_reference_points(spec);
     return EyePoints{ref[0], ref[1]};
 }
 
@@ -287,7 +296,8 @@ bool combine_eye_masks(const EyeMasks& masks, float weight_left, float weight_ri
 std::vector<uint8_t> make_eye_mask(int crop_size, const EyePoints& eyes, const EyeMaskParams& params,
                                    float weight_left, float weight_right) {
     std::vector<uint8_t> out;
-    combine_eye_masks(make_eye_masks(crop_size, eyes, params), weight_left, weight_right, out);
+    // Invalid masks leave `out` empty, which is this function's failure value.
+    (void)combine_eye_masks(make_eye_masks(crop_size, eyes, params), weight_left, weight_right, out);
     return out;
 }
 
@@ -367,7 +377,7 @@ bool EyeColorMatcher::apply(uint8_t* stylized, int stylized_stride, const uint8_
         return false;
     }
 
-    const bool restart = !has_time_ || now_ms < last_ms_ || now_ms - last_ms_ > cfg_.reset_gap_ms;
+    const bool restart = filter_restarts(has_time_, last_ms_, now_ms, cfg_.reset_gap_ms);
     if (restart) {
         state_ = EyeStats{};
     }
@@ -459,8 +469,8 @@ EyeWeights eye_visibility(const Landmarks5& landmarks, const EyeVisibilityParams
 }
 
 EyeWeightSmoother::EyeWeightSmoother(int64_t time_constant_ms, int64_t reset_gap_ms)
-    : time_constant_ms_(std::clamp<int64_t>(time_constant_ms, 0, 60'000)),
-      reset_gap_ms_(std::clamp<int64_t>(reset_gap_ms, 1, 3'600'000)) {}
+    : time_constant_ms_(std::clamp<int64_t>(time_constant_ms, 0, kMaxTimeConstantMs)),
+      reset_gap_ms_(std::clamp<int64_t>(reset_gap_ms, kMinResetGapMs, kMaxResetGapMs)) {}
 
 void EyeWeightSmoother::reset() {
     value_ = EyeWeights{};
@@ -470,7 +480,7 @@ void EyeWeightSmoother::reset() {
 
 EyeWeights EyeWeightSmoother::update(const EyeWeights& target, int64_t now_ms) {
     const EyeWeights t{unit_weight(target.left), unit_weight(target.right)};
-    const bool restart = !has_time_ || now_ms < last_ms_ || now_ms - last_ms_ > reset_gap_ms_;
+    const bool restart = filter_restarts(has_time_, last_ms_, now_ms, reset_gap_ms_);
     const double alpha = restart ? 1.0 : ema_alpha(now_ms - last_ms_, time_constant_ms_);
     has_time_ = true;
     last_ms_ = now_ms;

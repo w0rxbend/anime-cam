@@ -4,7 +4,8 @@
 // where they go:
 //
 //   mirror -> SCRFD face detection (every n-th frame) -> FaceTracker smoothing
-//          -> background: full-frame style model on a downscaled copy, upscaled
+//          -> pre-style stage (optional, see below)
+//          -> background: the style's background model on a downscaled copy, upscaled
 //             back (on a helper thread, in parallel with the face path)
 //          -> per face: aligned crop -> head style model -> masked paste-back
 //          -> strength blend with the original
@@ -14,10 +15,15 @@
 // eye against the original crop - are pasted into the UNSTYLIZED camera frame;
 // the background model is not run at all.
 //
-// Full-frame styles (StyleInfo::Kind::FullFrame, e.g. "ghibli") have no head
-// model: the frame is scaled down, redrawn by the style's one network and scaled
-// back. No detection, no tracking, no compositing; the background and region
-// settings do not apply.
+// Pre-style stage (RenderSettings::backdrop / beauty), applied to the camera
+// frame before any style network sees it:
+//   person mask (PersonSegmenter, on a helper thread while the face detector
+//   runs) -> the person composited over the chosen backdrop -> skin smoothing on
+//   the tracked faces.
+// Everything after it - the head crop, the background model, the eyes-only base and the strength blend - works on that frame, and so does
+// passthrough (stylize off), which then is a plain virtual background. Once a
+// backdrop is requested the real room is never shown: when the mask cannot be
+// computed the frame is the backdrop alone (FrameStats::backdrop_only).
 //
 // Style switches are glitch-free: the requested style's networks are loaded and
 // warmed up on a loader thread while the current style keeps rendering, then
@@ -32,13 +38,16 @@
 // Thread-safety: one thread calls load() and then process(); nothing else.
 
 #include "capture/v4l2_camera.hpp"
+#include "features/backdrop.hpp"
 #include "features/eye_region.hpp"
 #include "features/face_align.hpp"
 #include "features/face_tracker.hpp"
 #include "features/image_ops.hpp"
+#include "features/skin_smooth.hpp"
 #include "features/style_registry.hpp"
 #include "pipeline/model_store.hpp"
 #include "vision/face_detector.hpp"
+#include "vision/person_segmenter.hpp"
 #include "vision/stylizer.hpp"
 #include "vision/types.hpp"
 
@@ -63,13 +72,20 @@ struct ProcessorOptions {
     int max_faces = 1;
     int style_size = 0;   // 0 = the style's own crop size
     int bg_width = 640;
-    bool bg_width_explicit = false; // false: a style's own default_bg_width wins over bg_width
     int bg_every = 1;
     int threads = 4;      // threads for resize / warp / composite
     bool one_shot = false; // --image: no fades, no helper threads, style fixed at load()
+    // Person mask for the virtual background. "auto" picks matting_large on the
+    // GPU and pphumanseg on the CPU (whichever of the two is available).
+    std::string matting_model = "auto";
+    bool load_segmenter = true;      // false: no backdrop will ever be requested (one-shot without one)
+    bool backdrop_required = false;  // a backdrop is on from the start: load() fails without a segmenter
+    double backdrop_time = 0.0;      // one-shot: the time animated backdrops are drawn at, seconds
     // Test seam: when set and it returns true, the next network run fails. Called
     // from the processing thread and the background helper thread.
     std::function<bool()> inference_fault{};
+    // Same for the person segmenter (processing thread or helper thread).
+    std::function<bool()> segmenter_fault{};
 };
 
 struct RenderSettings {
@@ -78,7 +94,11 @@ struct RenderSettings {
     float strength = 1.0f;
     bool mirror = false;
     bool background_stylized = true;
-    bool eyes_only = false; // region "eyes"; ignored by full-frame styles
+    bool eyes_only = false; // region "eyes"
+    // Pre-style stage. Both also work with stylize = false.
+    BackdropSpec backdrop{};      // kind None = keep the real background
+    float beauty = 0.0f;          // skin smoothing strength 0..1; 0 = off
+    float beauty_detail = 0.35f;  // 0..1 share of the finest skin texture that is kept
 };
 
 struct FrameStats {
@@ -86,12 +106,17 @@ struct FrameStats {
     double bg_ms = 0.0;
     double head_ms = 0.0;
     double composite_ms = 0.0;
+    double seg_ms = 0.0;             // person mask: network + upsampling
+    double pre_ms = 0.0;             // backdrop render + composite, skin smoothing
     double total_ms = 0.0;
     int faces = 0;                   // stylized faces composited into this frame
+    int smoothed = 0;                // faces the skin smoothing was applied to
+    bool pre_applied = false;        // the pre-style stage changed the frame
+    bool backdrop = false;           // a backdrop is behind the person
+    bool backdrop_only = false;      // no usable person mask: the frame is the backdrop alone
     bool stylized = false;           // false = passthrough frame, or a network failed
     bool background_stylized = false;
     bool eyes_only = false;          // the faces were composited as eye patches only
-    bool full_frame = false;         // rendered by a full-frame style (no face path)
 };
 
 class FrameProcessor {
@@ -104,9 +129,24 @@ public:
 
     // Load the face detector and the first style synchronously. `want_background`
     // = false skips the background network (one-shot mode with --background
-    // original or --region eyes); full-frame styles load theirs regardless. frame_w / frame_h are only used to warm the background network
-    // up at the right size (0 = unknown).
-    bool load(const StyleInfo& style, bool want_background, int frame_w, int frame_h, std::string& err);
+    // original or --region eyes).
+    // frame_w / frame_h are only used to warm the background network up at the
+    // right size (0 = unknown).
+    [[nodiscard]] bool load(const StyleInfo& style, bool want_background, int frame_w, int frame_h,
+                            std::string& err);
+    // Only what the pre-style stage needs (face detector, person segmenter): for
+    // one-shot runs without a style. load() includes it.
+    [[nodiscard]] bool load_base(std::string& err);
+
+    // True when a backdrop can be composited (the person segmenter was loaded).
+    // Fixed by load() / load_base(), so any thread may ask while process() runs
+    // (the segmenter itself is reloaded on the helper thread when it moves to the CPU).
+    bool backdrop_available() const { return backdrop_ready_; }
+    const std::string& backdrop_unavailable_reason() const { return segmenter_err_; }
+    std::string segmenter_label() const;
+    // Pixels for BackdropKind::Image (copied). Call before process() starts.
+    [[nodiscard]] bool set_backdrop_image(const FrameRGB& image);
+    bool has_backdrop_image() const { return painter_.has_image(); }
 
     // Process one frame. `in` is consumed (mirrored in place, or swapped into
     // `out` for passthrough); `out` receives an RGB24 frame of the same size.
@@ -122,7 +162,7 @@ public:
     bool style_loading() const { return loader_.joinable(); }
     // True (once) when an asynchronous style load failed; `style` names the
     // style that could not be loaded.
-    bool take_style_error(std::string& style, std::string& err);
+    [[nodiscard]] bool take_style_error(std::string& style, std::string& err);
     // Most recent inference failure (empty when none); cleared by the call.
     std::string take_runtime_warning();
     // What the recovery from repeated inference failures just did (empty when
@@ -142,12 +182,9 @@ private:
         const StyleInfo* info = nullptr;
         CropSpec crop{};
         BorderMode border = BorderMode::Constant;
-        Stylizer head;                // not loaded for full-frame styles
-        std::unique_ptr<Stylizer> bg; // always set for full-frame styles
-        std::vector<uint8_t> mask;    // crop.size * crop.size (empty for full-frame styles)
-
-        // The network that decides the backend label.
-        const Stylizer& primary() const { return (info->full_frame() && bg) ? *bg : head; }
+        Stylizer head;                // decides the backend label
+        std::unique_ptr<Stylizer> bg; // only when the style has a background model and it is wanted
+        std::vector<uint8_t> mask;    // crop.size * crop.size
     };
 
     struct Track {
@@ -166,26 +203,45 @@ private:
         bool has_eye_points = false;
         uint64_t eye_track_id = 0;
         std::vector<uint8_t> eye_alpha; // combined mask handed to composite_face
+
+        // Skin smoothing (pre-style stage).
+        SkinSmoother skin;
+        uint64_t skin_track_id = 0;
     };
 
     class Worker;
 
-    std::unique_ptr<StyleNets> build_style(const StyleInfo& style, bool want_background,
-                                           int bg_w, int bg_h, std::string& err) const;
+    // What the recovery from repeated inference failures has tried so far.
+    enum class RecoverStage { None, Reloaded, ReloadedOnCpu };
+
+    [[nodiscard]] std::unique_ptr<StyleNets> build_style(const StyleInfo& style, bool want_background,
+                                                         int bg_w, int bg_h, std::string& err) const;
+    [[nodiscard]] bool build_face_mask(const StyleInfo& style, int size, std::vector<uint8_t>& mask,
+                                       std::string& err) const;
+    void install_nets(std::unique_ptr<StyleNets> nets);
     void request_style(const StyleInfo& style, bool recovery);
     void poll_loader(const StyleInfo* requested);
-    bool run_net(const Stylizer& net, const uint8_t* rgb, int width, int height, std::vector<uint8_t>& out,
-                 std::string& err) const;
+    [[nodiscard]] bool run_net(const Stylizer& net, const uint8_t* rgb, int width, int height,
+                               std::vector<uint8_t>& out, std::string& err) const;
     void note_inference_result(bool failed);
     std::string backend_name() const;
-    void background_dims(const StyleInfo& style, int frame_w, int frame_h, int& bg_w, int& bg_h) const;
+    void background_dims(int frame_w, int frame_h, int& bg_w, int& bg_h) const;
+    void prepare_background_job(const FrameRGB& in, FrameRGB& out, bool resumed, bool mirror_changed);
     void run_background();
-    void process_full_frame(FrameRGB& in, const RenderSettings& settings, float strength, bool resumed,
-                            bool mirror_changed, FrameRGB& out, FrameStats& stats, bool& failed);
+    bool post_or_run(void (FrameProcessor::*job)());
+    [[nodiscard]] bool stylize_faces(const FrameRGB& in, bool eyes, bool eyes_changed, bool faces_hidden,
+                                     bool detect_now, int64_t now_ms, FrameStats& stats);
+    void composite_faces(const FrameRGB& in, FrameRGB& out, bool eyes, bool bg_done, float strength,
+                         FrameStats& stats);
+    [[nodiscard]] bool load_person_segmenter(std::string& err);
+    void run_segmentation();
+    void apply_backdrop(FrameRGB& in, int64_t now_ms, bool seg_posted, FrameStats& stats);
+    void smooth_faces(FrameRGB& in, const RenderSettings& settings, float beauty, FrameStats& stats);
     const FaceObservation* observation_of(const TrackedFace& face) const;
     void prepare_eye_patches(Track& t, bool detected_now, int64_t now_ms);
     static void reset_eyes(Track& t);
     void track_faces(const FrameRGB& in, int64_t now_ms, bool detect_now, bool instant);
+    void update_tracks_from_observations(int w, int h, int64_t now_ms);
     FaceTrackerConfig tracker_config(bool instant) const;
     void set_warning(const std::string& text);
 
@@ -193,11 +249,35 @@ private:
     ProcessorOptions opt_;
 
     FaceDetector detector_;
+
+    // Pre-style stage.
+    PersonSegmenter segmenter_;
+    std::string segmenter_err_;     // why segmenter_ is not loaded
+    bool backdrop_ready_ = false;   // segmenter_ was loaded by load_base()
+    bool segmenter_cpu_noted_ = false;
+    PersonMaskRefiner refiner_;
+    PersonMask seg_mask_;           // network resolution
+    PersonMask seg_full_;           // frame resolution (PP-HumanSeg only)
+    BackdropPainter painter_;
+    bool painter_synced_ = false;
+    BackdropSpec last_backdrop_{};  // of the previous processed frame
+    std::vector<uint8_t> backdrop_buf_;
+    // Segmentation job state (written by process(), read by run_segmentation()).
+    const uint8_t* seg_src_ = nullptr;
+    int seg_w_ = 0;
+    int seg_h_ = 0;
+    bool seg_ok_ = false;
+    bool seg_use_full_ = false;
+    double seg_job_ms_ = 0.0;
+    std::string seg_err_;
     std::unique_ptr<StyleNets> nets_;
     std::vector<Track> tracks_;
     std::vector<FaceObservation> observations_;
 
-    // Asynchronous style loading.
+    // Asynchronous style loading. No mutex: loaded_ and loaded_err_ belong to
+    // the loader thread from request_style() until poll_loader() has joined it
+    // (loader_done_ only says that the join will not block), and nothing the
+    // loader reads (store_, opt_, want_background_) is written while it runs.
     std::thread loader_;
     std::atomic<bool> loader_done_{false};
     std::unique_ptr<StyleNets> loaded_;
@@ -212,11 +292,13 @@ private:
 
     // Recovery from networks that fail at run time.
     int fail_streak_ = 0;     // consecutive stylized frames with a failed network
-    int recover_stage_ = 0;   // 0 = nothing tried, 1 = reloaded, 2 = reloaded on the CPU
+    RecoverStage recover_stage_ = RecoverStage::None;
     bool degraded_ = false;   // fail_streak_ reached the limit and no frame succeeded since
     uint64_t backend_epoch_ = 0;
 
     // Background job state (written by process(), read by run_background()).
+    // worker_ runs one job at a time and process() does not touch the state of
+    // a posted job before worker_->wait() returned, so none of it is locked.
     std::unique_ptr<Worker> worker_;
     const uint8_t* bg_src_ = nullptr;
     uint8_t* bg_dst_ = nullptr;
@@ -242,7 +324,7 @@ private:
     int last_h_ = 0;
     bool last_mirror_ = false;
     bool last_eyes_ = false;
-    bool restart_tracking_ = false; // frames went by without the face path (full-frame style)
+    bool restart_tracking_ = false; // frames went by without the face path (nothing needed tracking)
     bool force_detect_ = true;
     std::string warning_;
     std::string notice_;

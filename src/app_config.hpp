@@ -8,7 +8,7 @@ inline constexpr const char* kAppName = "anime-cam";
 // Version of this build: ANIMECAM_VERSION from the build system (the CMake
 // project version unless a release overrides it). Used by --version, --help
 // and /api/status alike.
-const char* app_version();
+[[nodiscard]] const char* app_version();
 inline constexpr const char* kDefaultOutPath = "anime-cam-out.jpg";
 
 struct AppConfig {
@@ -17,6 +17,7 @@ struct AppConfig {
     bool show_version = false;
     bool list_devices = false;
     bool list_styles = false;
+    bool list_backdrops = false;
 
     // Capture / input
     std::string device;            // -d/--device: index, /dev/videoN or name substring; empty = interactive/auto
@@ -34,10 +35,16 @@ struct AppConfig {
     std::string background = "stylized"; // --background stylized|original
     std::string region = "face";   // --region face|eyes
     int bg_width = 640;            // --bg-width 256..1280: background stylizer input width
-    bool bg_width_set = false;     // --bg-width was given (else a full-frame style uses its own default)
     int bg_every = 1;              // --bg-every 1..10: re-stylize the background every n-th frame
     bool stylize = true;           // --no-stylize => passthrough
     bool mirror = false;           // --mirror
+
+    // Pre-style stage: virtual background and face smoothing
+    std::string backdrop = "off";  // --backdrop off|blur[:n]|#rrggbb|<preset>|<file.jpg>; main parses it
+    float backdrop_time = 0.0f;    // --backdrop-time <s>: animation time used by --image
+    float beauty = 0.0f;           // --beauty 0..1 skin smoothing strength (0 = off)
+    float beauty_detail = 0.35f;   // --beauty-detail 0..1 share of fine skin texture kept
+    std::string matting_model = "auto"; // --matting-model auto|matting_large|pphumanseg
 
     // Face detection & tracking
     std::string face_model = "scrfd_2.5g_kps"; // --face-model scrfd_2.5g_kps|scrfd_10g_kps
@@ -69,12 +76,13 @@ struct AppConfig {
 // Validate and normalize a populated AppConfig (ranges, IPv4 host, model and
 // style name syntax, flag combinations). Style names are only checked for
 // charset/length here; main validates them against the style registry.
-bool validate_app_config(AppConfig& cfg, std::string& err);
+[[nodiscard]] bool validate_app_config(AppConfig& cfg, std::string& err);
 
 // Parse CLI arguments into AppConfig. Returns false and populates err on
 // invalid flags. -h/--help and -V/--version win immediately at the position
-// they appear; -l/--list-devices and --list-styles skip value validation.
-bool parse_cli_args(int argc, const char* const* argv, AppConfig& cfg, std::string& err);
+// they appear; -l/--list-devices, --list-styles and --list-backdrops skip value
+// validation.
+[[nodiscard]] bool parse_cli_args(int argc, const char* const* argv, AppConfig& cfg, std::string& err);
 
 // Print formatted CLI usage/help text to stdout.
 void print_cli_help(const char* argv0);

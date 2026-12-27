@@ -1,5 +1,6 @@
 #include "server/stream_server.hpp"
 #include "server/web/camera_page.hpp"
+#include "server/web/help_page.hpp"
 #include "test_http_helpers.hpp"
 
 #include <atomic>
@@ -9,7 +10,6 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
-#include <dirent.h>
 #include <iostream>
 #include <netinet/tcp.h>
 #include <poll.h>
@@ -25,29 +25,8 @@ namespace {
 
 using namespace acam;
 
-std::string recv_until_double_lf(int fd) {
-    std::string out;
-    char buf[2048];
-    for (int i = 0; i < 16 && out.find("\n\n") == std::string::npos; ++i) {
-        const ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
-        if (n <= 0) break;
-        out.append(buf, static_cast<size_t>(n));
-    }
-    return out;
-}
-
-size_t count_open_fds() {
-    DIR* dp = ::opendir("/proc/self/fd");
-    CHECK(dp != nullptr);
-    size_t count = 0;
-    while (dirent* ent = ::readdir(dp)) {
-        if (std::strcmp(ent->d_name, ".") != 0 && std::strcmp(ent->d_name, "..") != 0) {
-            ++count;
-        }
-    }
-    ::closedir(dp);
-    return count;
-}
+using test_http::count_open_fds;
+using test_http::recv_until_double_lf;
 
 bool take_any(StreamServer& srv) {
     ControlRequest c;
@@ -1222,7 +1201,7 @@ void test_snapshot_concurrency_sse_delta_and_route_edge_cases() {
 
         // Path traversal attempts never reach a filesystem: nothing but fixed routes exists
         for (const char* trav_path : {"/../../../etc/passwd", "/camera/../../etc/passwd",
-                                      "/%2e%2e/%2e%2e/etc/passwd", "/models/dctnet_anime_h.ncnn.bin"}) {
+                                      "/%2e%2e/%2e%2e/etc/passwd", "/models/dctnet_artstyle_h.ncnn.bin"}) {
             const std::string trav = http_request(port, "GET", trav_path);
             CHECK(trav.find("404 Not Found") != std::string::npos);
             CHECK(trav.find("root:") == std::string::npos);
@@ -2283,6 +2262,63 @@ void test_control_query_parser() {
     CHECK(parse_control_query("style=keep&strength=0.25", keep));
     const std::string too_long = "style=" + std::string(65, 'a');
     const std::string long_number = "strength=0." + std::string(40, '1');
+    // Virtual background and face smoothing.
+    {
+        ControlRequest b;
+        CHECK(parse_control_query("backdrop=sakura", b));
+        CHECK(b.any() && b.backdrop && *b.backdrop == "sakura" && !b.beauty && !b.beauty_detail && !b.style);
+        b = ControlRequest{};
+        CHECK(parse_control_query("backdrop=off&beauty=0.5&beauty_detail=0.2", b));
+        CHECK(*b.backdrop == "off" && *b.beauty == 0.5f && *b.beauty_detail > 0.19f && *b.beauty_detail < 0.21f);
+        // '#' cannot travel in a query: colours arrive percent-encoded and are
+        // handed on as "#...".
+        b = ControlRequest{};
+        CHECK(parse_control_query("backdrop=%2300FF7f", b));
+        CHECK(*b.backdrop == "#00FF7f");
+        b = ControlRequest{};
+        CHECK(parse_control_query("backdrop=%23abc", b));
+        CHECK(*b.backdrop == "#abc");
+        // The form for hand-written URLs: bare hex digits, no '#' to escape.
+        b = ControlRequest{};
+        CHECK(parse_control_query("backdrop=ff8800", b));
+        CHECK(*b.backdrop == "#ff8800");
+        b = ControlRequest{};
+        CHECK(parse_control_query("backdrop=F80&style=3d", b));
+        CHECK(*b.backdrop == "#F80" && *b.style == "3d");
+        // Other lengths of hex digits, and words, stay names for the pipeline to look up.
+        for (const char* name : {"ff", "ff88", "ff880", "ff88001", "sakura", "green", "blur", "none", "off",
+                                 "image", "f8g"}) {
+            b = ControlRequest{};
+            CHECK(parse_control_query(std::string("backdrop=") + name, b));
+            CHECK(*b.backdrop == name);
+        }
+        b = ControlRequest{};
+        CHECK(parse_control_query("backdrop=blur:2.5", b));
+        CHECK(*b.backdrop == "blur:2.5");
+        b = ControlRequest{};
+        CHECK(parse_control_query("backdrop=image&beauty=7", b));
+        CHECK(*b.backdrop == "image" && *b.beauty == 1.0f); // clamped like strength
+        b = ControlRequest{};
+        CHECK(parse_control_query("beauty=-3", b));
+        CHECK(*b.beauty == 0.0f);
+        // Nothing that could name a file, and no other escapes.
+        for (const char* bad :
+             {"backdrop", "backdrop=", "backdrop=room.jpg", "backdrop=/etc/passwd", "backdrop=../room",
+              "backdrop=a/b", "backdrop=..", "backdrop=.", "backdrop=%2e%2e%2fx", "backdrop=%2Fetc",
+              "backdrop=%23", "backdrop=%2312", "backdrop=%231234", "backdrop=%2300ff0g", "backdrop=%2300ff000",
+              "backdrop=%2300ff00.jpg", "backdrop=#00ff00", "backdrop=hex:ff8800", "backdrop=ff8800.jpg",
+              "backdrop=blur%3A2", "backdrop=a b", "backdrop=a%20b", "backdrop=a\\b",
+              "backdrop=blur:", "backdrop=blur:x", "backdrop=blur:-1", "backdrop=blur:1e3", "backdrop=blur:1:2",
+              "backdrop=blur:../x", "backdrop=sky:1", "backdrop=~", "backdrop=a.b",
+              "backdrop=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "backdrop=a&backdrop=b", "Backdrop=sakura",
+              "beauty", "beauty=", "beauty=high", "beauty=1e-1", "beauty=nan", "beauty=0.1&beauty=0.2",
+              "beauty_detail=", "beauty_detail=x", "beauty-detail=0.5"}) {
+            ControlRequest untouched;
+            CHECK(!parse_control_query(bad, untouched));
+            CHECK(!untouched.any());
+        }
+    }
+
     for (const std::string& bad :
          {std::string(""), std::string("&"), std::string("&&&"), std::string("style"), std::string("style="),
           too_long, std::string("style=a b"), std::string("style=a%20b"), std::string("style=a/b"),
@@ -2314,6 +2350,87 @@ void test_control_query_parser() {
     }
 }
 
+// GET /camera/<style>: one page address per configured style, and GET /help.
+void test_style_page_routes() {
+    StreamServer srv;
+    ServerConfig scfg;
+    scfg.camera_styles = {"3d", "artstyle", "hand-drawn_v2.1"};
+    const int port = start_test_server(srv, scfg, 22380);
+    const std::string page(kCameraPageHtml);
+
+    // Known styles serve the camera page itself, with the page security headers; the query
+    // belongs to the page and never changes the document.
+    for (const char* known : {"/camera/3d", "/camera/artstyle", "/camera/hand-drawn_v2.1",
+                              "/camera/artstyle?backdrop=sakura&beauty=0.5&region=face&strength=0.8&fit=cover",
+                              "/camera/3d?backdrop=%23ff8800&debug=1", "/camera/3d?bogus=1&style=x"}) {
+        const std::string g = http_request(port, "GET", known);
+        CHECK(g.find("200 OK") != std::string::npos);
+        CHECK(g.find("Content-Type: text/html; charset=utf-8\r\n") != std::string::npos);
+        CHECK(g.find("Content-Security-Policy: default-src 'none';") != std::string::npos);
+        CHECK(g.find("X-Frame-Options: SAMEORIGIN\r\n") != std::string::npos);
+        CHECK(body_of(g) == page);
+        const std::string h = http_request(port, "HEAD", known);
+        CHECK(h.find("200 OK") != std::string::npos);
+        CHECK(h.find("Content-Length: " + std::to_string(page.size()) + "\r\n") != std::string::npos);
+        CHECK(is_bodyless(h));
+    }
+
+    // Everything else under /camera/ is a 404: unknown names, another case, a trailing
+    // slash, nested or escaped paths, the empty name.
+    for (const char* unknown : {"/camera/", "/camera/anime", "/camera/design", "/camera/ghibli", "/camera/nope",
+                                "/camera/ArtStyle", "/camera/ARTSTYLE", "/camera/3D", "/camera/artstyle/",
+                                "/camera/3d/", "/camera//3d", "/camera/3d/x", "/camera/artstyle.html",
+                                "/camera/%33d", "/camera/art%73tyle", "/camera/3d%20", "/camera/../camera/3d",
+                                "/camera.html/3d", "/camera3d", "/Camera/3d", "/3d", "/camera/hand-drawn"}) {
+        const std::string g = http_request(port, "GET", unknown);
+        CHECK(g.find("404 Not Found") != std::string::npos);
+        CHECK(body_of(g) == "Not Found"); // nothing of the request is echoed
+        CHECK(is_bodyless(http_request(port, "HEAD", unknown)));
+    }
+
+    // A page is only read: no state-changing method on it, and loading it queues no control.
+    for (const char* method : {"POST", "PUT", "DELETE"}) {
+        const std::string r = http_request(port, method, "/camera/artstyle?style=3d&mirror=1");
+        CHECK(r.find("405 Method Not Allowed") != std::string::npos);
+        CHECK(r.find("Allow: GET, HEAD\r\n") != std::string::npos);
+    }
+    CHECK(!take_any(srv));
+
+    // The page then performs the POST itself, with exactly the values of its address.
+    CHECK(http_request(port, "POST",
+                       "/api/control?backdrop=sakura&beauty=0.5&region=face&strength=0.8&style=artstyle")
+              .find("204 No Content") != std::string::npos);
+    ControlRequest c;
+    CHECK(srv.take_control(c));
+    CHECK(c.style && *c.style == "artstyle" && c.backdrop && *c.backdrop == "sakura");
+    CHECK(c.region && *c.region == "face" && c.beauty && *c.beauty == 0.5f);
+    CHECK(c.strength && *c.strength > 0.79f && *c.strength < 0.81f);
+
+    // GET /help: the URL list / parameter table page.
+    {
+        const std::string g = http_request(port, "GET", "/help");
+        CHECK(g.find("200 OK") != std::string::npos);
+        CHECK(g.find("Content-Security-Policy: default-src 'none';") != std::string::npos);
+        CHECK(body_of(g) == std::string(kHelpPageHtml));
+        CHECK(is_bodyless(http_request(port, "HEAD", "/help?x=1")));
+        CHECK(http_request(port, "POST", "/help").find("405 Method Not Allowed") != std::string::npos);
+        for (const char* gone : {"/help/", "/help.html", "/Help"}) {
+            CHECK(http_request(port, "GET", gone).find("404 Not Found") != std::string::npos);
+        }
+    }
+    srv.stop();
+
+    // Without configured styles only the plain page addresses exist.
+    StreamServer plain;
+    ServerConfig plain_cfg;
+    const int plain_port = start_test_server(plain, plain_cfg, 22400);
+    CHECK(http_request(plain_port, "GET", "/camera").find("200 OK") != std::string::npos);
+    for (const char* none : {"/camera/3d", "/camera/artstyle", "/camera/"}) {
+        CHECK(http_request(plain_port, "GET", none).find("404 Not Found") != std::string::npos);
+    }
+    plain.stop();
+}
+
 void test_control_validation_and_merge() {
     StreamServer srv;
     ServerConfig scfg;
@@ -2331,6 +2448,9 @@ void test_control_validation_and_merge() {
                             "/api/control?strength=1e3", "/api/control?strength=nan", "/api/control?strength=",
                             "/api/control?background=a/b", "/api/control?bogus=1",
                             "/api/control?region=", "/api/control?region=a%20b",
+                            "/api/control?backdrop=room.jpg", "/api/control?backdrop=/etc/passwd",
+                            "/api/control?backdrop=..%2Froom", "/api/control?backdrop=%2300ff0",
+                            "/api/control?beauty=lots", "/api/control?beauty_detail=",
                             "/api/control?style=ok&bogus=1", "/api/control?style=a&style=b",
                             "/api/control?style=ok&stylize=maybe", "/api/control?name=hearts"}) {
         const std::string r = http_request(port, "POST", bad);
@@ -2478,6 +2598,7 @@ int main() {
     test_info_json_status_routes();
     test_state_and_events_routes();
     test_control_query_parser();
+    test_style_page_routes();
     test_control_validation_and_merge();
 
     std::cout << "All StreamServer concurrency, HTTP/SSE/CORS, and control API tests passed!\n";

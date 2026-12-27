@@ -18,6 +18,16 @@ constexpr size_t kMaxSendMsgIov = static_cast<size_t>(IOV_MAX);
 constexpr size_t kMaxSendMsgIov = 1024;
 #endif
 
+// Without a wake fd a wait can only notice shutdown by re-checking `running`, so poll in slices.
+constexpr int kUnwakeablePollSliceMs = 100;
+
+// poll() events that mean the peer is gone (POLLRDHUP: it shut down its writing half).
+constexpr short kPeerGoneEvents = POLLHUP | POLLERR
+#ifdef POLLRDHUP
+                                  | POLLRDHUP
+#endif
+    ;
+
 } // namespace
 
 PollWaitStatus wait_fd_until(int fd, short events, const SendContext& ctx) {
@@ -36,7 +46,7 @@ PollWaitStatus wait_fd_until(int fd, short events, const SendContext& ctx) {
         std::chrono::ceil<std::chrono::milliseconds>(ctx.deadline - now).count();
     const int rem_ms = static_cast<int>(
         std::clamp<MsRep>(raw_rem_ms, 1, static_cast<MsRep>(std::numeric_limits<int>::max())));
-    const int wait_ms = (ctx.wake_fd >= 0) ? rem_ms : std::min(rem_ms, 100);
+    const int wait_ms = (ctx.wake_fd >= 0) ? rem_ms : std::min(rem_ms, kUnwakeablePollSliceMs);
 
     pollfd pfds[2]{};
     pfds[0].fd = fd;
@@ -171,21 +181,13 @@ bool peer_disconnected(int fd) {
     if (fd < 0) return true;
     pollfd pfd{};
     pfd.fd = fd;
-    pfd.events = POLLIN | POLLHUP | POLLERR
-#ifdef POLLRDHUP
-                 | POLLRDHUP
-#endif
-        ;
+    pfd.events = static_cast<short>(POLLIN | kPeerGoneEvents);
     int r = 0;
     do {
         r = ::poll(&pfd, 1, 0);
     } while (r < 0 && errno == EINTR);
     if (r <= 0) return false;
-    short dead_mask = POLLHUP | POLLERR | POLLNVAL;
-#ifdef POLLRDHUP
-    dead_mask |= POLLRDHUP;
-#endif
-    if (pfd.revents & dead_mask) return true;
+    if (pfd.revents & (kPeerGoneEvents | POLLNVAL)) return true;
     if (pfd.revents & POLLIN) {
         char tmp = 0;
         ssize_t n = 0;

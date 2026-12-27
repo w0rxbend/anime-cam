@@ -5,39 +5,36 @@
 
 #include <filesystem>
 #include <fstream>
+#include <ios>
 #include <utility>
 
 namespace acam {
 
 namespace {
 
-std::string missing_model_error(std::string_view stem, const std::string& dir, bool dir_from_cli) {
-    return "model '" + std::string(stem) + "' not found: expected " + dir + "/" + std::string(stem) +
-           ".ncnn.param and .ncnn.bin" + (dir_from_cli ? "" : " (pass --models-dir <dir>)");
+// The two files of an ncnn model on disk.
+struct ModelFiles {
+    std::string param;
+    std::string bin;
+};
+
+ModelFiles model_files(const std::string& dir, std::string_view stem) {
+    const std::string base = (std::filesystem::path(dir) / std::string(stem)).string();
+    return {base + ".ncnn.param", base + ".ncnn.bin"};
 }
 
 } // namespace
 
 ModelStore::ModelStore(std::string cli_models_dir, const char* argv0)
-    : cli_dir_(std::move(cli_models_dir)), dir_(find_models_dir(argv0, cli_dir_)),
-      search_dirs_(model_search_dirs(dir_, model_search_env_from_process(), current_exe_path())) {}
+    : cli_dir_(std::move(cli_models_dir)), dir_(find_models_dir(argv0, cli_dir_)) {}
 
-ModelStore::ModelStore(std::string cli_models_dir, std::vector<std::string> search_dirs)
-    : cli_dir_(std::move(cli_models_dir)), dir_(find_models_dir(nullptr, cli_dir_)),
-      search_dirs_(std::move(search_dirs)) {
-    search_dirs_.insert(search_dirs_.begin(), dir_);
+bool ModelStore::on_disk(std::string_view stem) const {
+    return !stem.empty() && model_pair_exists(dir_, stem);
 }
 
-std::string ModelStore::locate(std::string_view stem) const {
-    if (stem.empty()) {
-        return {};
-    }
-    for (const std::string& dir : search_dirs_) {
-        if (model_pair_exists(dir, stem)) {
-            return dir;
-        }
-    }
-    return {};
+std::string ModelStore::missing_model_error(std::string_view stem) const {
+    return "model '" + std::string(stem) + "' not found: expected " + dir_ + "/" + std::string(stem) +
+           ".ncnn.param and .ncnn.bin" + (cli_dir_.empty() ? " (pass --models-dir <dir>)" : "");
 }
 
 bool ModelStore::is_embedded(std::string_view stem) const {
@@ -45,41 +42,20 @@ bool ModelStore::is_embedded(std::string_view stem) const {
 }
 
 bool ModelStore::available(std::string_view stem) const {
-    return is_embedded(stem) || !locate(stem).empty();
+    return is_embedded(stem) || on_disk(stem);
 }
 
 std::string ModelStore::source_of(std::string_view stem) const {
-    if (is_embedded(stem)) {
-        return "embedded";
-    }
-    const std::string found = locate(stem);
-    return found.empty() ? dir_ : found;
+    return is_embedded(stem) ? "embedded" : dir_;
 }
 
 bool ModelStore::style_available(const StyleInfo& style) const {
-    if (!style.full_frame() && !available(style.head_model)) {
-        return false;
-    }
-    if (style.full_frame() && !style.has_background_model()) {
-        return false;
-    }
-    return !style.has_background_model() || available(style.bg_model);
+    return available(style.head_model) && (!style.has_background_model() || available(style.bg_model));
 }
 
 std::string ModelStore::style_missing_error(const StyleInfo& style) const {
-    const std::string name(style.name);
-    if (style.external) {
-        std::string searched;
-        for (const std::string& dir : search_dirs_) {
-            searched += (searched.empty() ? "" : ", ") + dir;
-        }
-        return "style '" + name + "' needs an external model that is not installed: run " +
-               std::string(style.install_script) + " (non-commercial licence; looked for " +
-               std::string(style.bg_model) + ".ncnn.param/.bin in " + searched + ")";
-    }
-    const std::string_view stem =
-        (!style.full_frame() && !available(style.head_model)) ? style.head_model : style.bg_model;
-    return "style '" + name + "': " + missing_model_error(stem, dir_, !cli_dir_.empty());
+    const std::string_view stem = !available(style.head_model) ? style.head_model : style.bg_model;
+    return "style '" + std::string(style.name) + "': " + missing_model_error(stem);
 }
 
 bool ModelStore::load_stylizer(std::string_view stem, const StylizerSpec& spec,
@@ -87,13 +63,12 @@ bool ModelStore::load_stylizer(std::string_view stem, const StylizerSpec& spec,
     if (is_embedded(stem)) {
         return out.load_from_memory(*find_embedded_model(stem), spec, options, err);
     }
-    const std::string found = locate(stem);
-    if (found.empty()) {
-        err = missing_model_error(stem, dir_, !cli_dir_.empty());
+    if (!on_disk(stem)) {
+        err = missing_model_error(stem);
         return false;
     }
-    const std::filesystem::path base = std::filesystem::path(found) / std::string(stem);
-    return out.load(base.string() + ".ncnn.param", base.string() + ".ncnn.bin", spec, options, err);
+    const ModelFiles files = model_files(dir_, stem);
+    return out.load(files.param, files.bin, spec, options, err);
 }
 
 bool ModelStore::load_detector(FaceModelKind kind, const InferenceOptions& options, int target_size,
@@ -102,14 +77,32 @@ bool ModelStore::load_detector(FaceModelKind kind, const InferenceOptions& optio
     if (is_embedded(stem)) {
         return out.load_from_memory(kind, *find_embedded_model(stem), options, err, target_size);
     }
-    const std::string found = locate(stem);
-    if (found.empty()) {
-        err = missing_model_error(stem, dir_, !cli_dir_.empty());
+    if (!on_disk(stem)) {
+        err = missing_model_error(stem);
         return false;
     }
-    const std::filesystem::path base = std::filesystem::path(found) / std::string(stem);
-    return out.load(kind, base.string() + ".ncnn.param", base.string() + ".ncnn.bin", options, err,
-                    target_size);
+    const ModelFiles files = model_files(dir_, stem);
+    return out.load(kind, files.param, files.bin, options, err, target_size);
+}
+
+bool ModelStore::segmenter_available(PersonSegKind kind) const {
+    const std::string_view stem = person_seg_model_name(kind);
+    return find_embedded_model(stem) != nullptr || on_disk(stem);
+}
+
+bool ModelStore::load_segmenter(PersonSegKind kind, const InferenceOptions& options, PersonSegmenter& out,
+                                std::string& err) const {
+    const std::string_view stem = person_seg_model_name(kind);
+    const EmbeddedModelData* embedded = find_embedded_model(stem);
+    if ((embedded == nullptr || !cli_dir_.empty()) && on_disk(stem)) {
+        const ModelFiles files = model_files(dir_, stem);
+        return out.load(files.param, files.bin, options, err, kind);
+    }
+    if (embedded != nullptr) {
+        return out.load_from_memory(*embedded, options, err, kind);
+    }
+    err = missing_model_error(stem);
+    return false;
 }
 
 bool ModelStore::load_asset(std::string_view name, size_t expected_size, std::vector<uint8_t>& out,

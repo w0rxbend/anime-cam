@@ -44,12 +44,12 @@ bool is_v4l2_loopback_driver(std::string_view driver);
 // - If expected_w > 0 and expected_h > 0, rejects frames whose decoded dimensions differ.
 // - If expected_w == 0 and expected_h == 0, accepts any valid dimensions in 1..8192.
 // - On failure, `out` is left completely untouched.
-bool decode_mjpeg_frame(void* tj_handle, const uint8_t* src, size_t len,
+[[nodiscard]] bool decode_mjpeg_frame(void* tj_handle, const uint8_t* src, size_t len,
                         int expected_w, int expected_h, FrameRGB& out, std::string& err);
 
 // Decode a packed YUYV 4:2:2 frame with explicit row stride (bytesperline) into RGB24.
 // Returns false if dimensions are invalid or len < height * max(bytesperline, width * 2).
-bool decode_yuyv_frame(const uint8_t* src, size_t len, int width, int height,
+[[nodiscard]] bool decode_yuyv_frame(const uint8_t* src, size_t len, int width, int height,
                        size_t bytesperline, FrameRGB& out);
 
 class V4L2Camera {
@@ -60,11 +60,11 @@ public:
     V4L2Camera(const V4L2Camera&) = delete;
     V4L2Camera& operator=(const V4L2Camera&) = delete;
 
-    bool open(const std::string& device_path, int req_width, int req_height, int req_fps, std::string& err);
+    [[nodiscard]] bool open(const std::string& device_path, int req_width, int req_height, int req_fps, std::string& err);
     void close();
 
     // Grab the latest frame (blocking up to timeout_ms) and decode to RGB24.
-    bool grab_rgb(FrameRGB& out, int timeout_ms, std::string& err);
+    [[nodiscard]] bool grab_rgb(FrameRGB& out, int timeout_ms, std::string& err);
 
     int width() const { return width_; }
     int height() const { return height_; }

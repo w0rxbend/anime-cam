@@ -1,5 +1,7 @@
 #include "capture/jpeg_encoder.hpp"
 
+#include "capture/capture_internal.hpp"
+
 #include <algorithm>
 #include <limits>
 #include <new>
@@ -9,7 +11,7 @@ namespace acam {
 
 namespace {
 
-constexpr int kMaxJpegDim = 8192;
+using capture_detail::kMaxImageDim;
 
 int to_tj_subsamp(JpegSubsampling s) {
     switch (s) {
@@ -41,7 +43,7 @@ void JpegEncoder::reset() {
 bool JpegEncoder::encode_rgb(const uint8_t* rgb, int width, int height, int quality,
                              std::vector<uint8_t>& out, std::string& err,
                              JpegSubsampling subsampling) {
-    if (!rgb || width <= 0 || height <= 0 || width > kMaxJpegDim || height > kMaxJpegDim) {
+    if (!rgb || width <= 0 || height <= 0 || width > kMaxImageDim || height > kMaxImageDim) {
         err = "Invalid RGB frame dimensions for JPEG encoding";
         return false;
     }

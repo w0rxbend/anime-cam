@@ -4,6 +4,8 @@
 
 #include <cerrno>
 #include <fcntl.h>
+#include <string>
+#include <string_view>
 #include <sys/socket.h>
 #include <utility>
 
@@ -14,6 +16,46 @@ namespace {
 constexpr size_t kMaxSseClients = 32;
 constexpr size_t kMaxSsePendingBytes = 64 * 1024;
 constexpr int kMaxSseStalls = 16;
+
+std::string make_sse_event(const std::string& json) {
+    constexpr std::string_view kPrefix = "data: ";
+    constexpr std::string_view kTerminator = "\n\n";
+    std::string event;
+    event.reserve(kPrefix.size() + json.size() + kTerminator.size());
+    event += kPrefix;
+    event += json;
+    event += kTerminator;
+    return event;
+}
+
+enum class SendProgress {
+    Complete,   // everything from `offset` on was written
+    WouldBlock, // the socket buffer is full; `offset` marks how far the write got
+    Failed,     // socket error, or the client stalled kMaxSseStalls times in a row
+};
+
+// Non-blocking write of data[offset..] that advances `offset` past the bytes sent. `stall_count`
+// counts consecutive would-block results and is cleared by any progress.
+SendProgress send_nonblocking(int fd, std::string_view data, size_t& offset, int& stall_count) {
+    while (offset < data.size()) {
+        const ssize_t n = ::send(fd, data.data() + offset, data.size() - offset,
+                                 MSG_NOSIGNAL | MSG_DONTWAIT);
+        if (n > 0) {
+            offset += static_cast<size_t>(n);
+            stall_count = 0;
+            continue;
+        }
+        if (n < 0 && errno == EINTR) {
+            continue;
+        }
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            ++stall_count;
+            return (stall_count < kMaxSseStalls) ? SendProgress::WouldBlock : SendProgress::Failed;
+        }
+        return SendProgress::Failed;
+    }
+    return SendProgress::Complete;
+}
 
 } // namespace
 
@@ -45,23 +87,13 @@ std::string SseChannel::snapshot() const {
 }
 
 bool SseChannel::flush_pending_locked(int fd, Client& c) {
-    while (c.pending_offset < c.pending.size()) {
-        const char* ptr = c.pending.data() + c.pending_offset;
-        const size_t rem = c.pending.size() - c.pending_offset;
-        const ssize_t n = ::send(fd, ptr, rem, MSG_NOSIGNAL | MSG_DONTWAIT);
-        if (n > 0) {
-            c.pending_offset += static_cast<size_t>(n);
-            c.stall_count = 0;
-            continue;
-        }
-        if (n < 0 && errno == EINTR) {
-            continue;
-        }
-        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-            ++c.stall_count;
-            return c.stall_count < kMaxSseStalls;
-        }
-        return false;
+    switch (send_nonblocking(fd, c.pending, c.pending_offset, c.stall_count)) {
+        case SendProgress::Failed:
+            return false;
+        case SendProgress::WouldBlock:
+            return true;
+        case SendProgress::Complete:
+            break;
     }
     c.pending.clear();
     c.pending_offset = 0;
@@ -81,68 +113,61 @@ bool SseChannel::send_frame_locked(int fd, Client& c, const std::string& sse_msg
     }
 
     size_t sent = 0;
-    while (sent < sse_msg.size()) {
-        const ssize_t n = ::send(fd, sse_msg.data() + sent, sse_msg.size() - sent,
-                                 MSG_NOSIGNAL | MSG_DONTWAIT);
-        if (n > 0) {
-            sent += static_cast<size_t>(n);
-            c.stall_count = 0;
-            continue;
-        }
-        if (n < 0 && errno == EINTR) {
-            continue;
-        }
-        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-            ++c.stall_count;
-            if (c.stall_count >= kMaxSseStalls) {
-                return false;
-            }
-            if (sent > 0) {
-                const size_t rem = sse_msg.size() - sent;
-                if (rem > kMaxSsePendingBytes) {
-                    return false;
-                }
-                c.pending.assign(sse_msg, sent, rem);
-                c.pending_offset = 0;
-                c.dirty = false;
-            } else {
-                c.dirty = true;
-            }
+    switch (send_nonblocking(fd, sse_msg, sent, c.stall_count)) {
+        case SendProgress::Failed:
+            return false;
+        case SendProgress::Complete:
+            c.dirty = false;
             return true;
-        }
+        case SendProgress::WouldBlock:
+            break;
+    }
+    if (sent == 0) {
+        // Nothing of this frame is on the wire, so it can simply be superseded by a later resync.
+        c.dirty = true;
+        return true;
+    }
+    // A partially written frame must be completed before anything else is sent to this client.
+    const size_t rem = sse_msg.size() - sent;
+    if (rem > kMaxSsePendingBytes) {
         return false;
     }
+    c.pending.assign(sse_msg, sent, rem);
+    c.pending_offset = 0;
     c.dirty = false;
     return true;
 }
 
-void SseChannel::prune_disconnected_locked() {
-    std::string resync_msg;
+template <typename Keep>
+void SseChannel::retain_clients_locked(Keep&& keep) {
     auto it = clients_.begin();
     while (it != clients_.end()) {
-        if (peer_disconnected(it->fd.get())) {
+        if (keep(*it)) {
+            ++it;
+        } else {
             close_client(*it);
             it = clients_.erase(it);
-            continue;
         }
-        if (it->pending_offset < it->pending.size() &&
-            !flush_pending_locked(it->fd.get(), *it)) {
-            close_client(*it);
-            it = clients_.erase(it);
-            continue;
-        }
-        if (it->pending_offset == it->pending.size() && it->dirty) {
-            if (resync_msg.empty()) {
-                resync_msg = "data: " + latest_json_ + "\n\n";
-            }
-            if (!send_frame_locked(it->fd.get(), *it, resync_msg)) {
-                close_client(*it);
-                it = clients_.erase(it);
-                continue;
-            }
-        }
-        ++it;
     }
+}
+
+void SseChannel::prune_disconnected_locked() {
+    std::string resync_msg;
+    retain_clients_locked([&](Client& c) {
+        if (peer_disconnected(c.fd.get())) {
+            return false;
+        }
+        if (c.pending_offset < c.pending.size() && !flush_pending_locked(c.fd.get(), c)) {
+            return false;
+        }
+        if (c.pending_offset == c.pending.size() && c.dirty) {
+            if (resync_msg.empty()) {
+                resync_msg = make_sse_event(latest_json_);
+            }
+            return send_frame_locked(c.fd.get(), c, resync_msg);
+        }
+        return true;
+    });
 }
 
 void SseChannel::publish(std::string json) {
@@ -151,20 +176,8 @@ void SseChannel::publish(std::string json) {
     if (clients_.empty()) {
         return;
     }
-    std::string sse_msg;
-    sse_msg.reserve(latest_json_.size() + 8);
-    sse_msg += "data: ";
-    sse_msg += latest_json_;
-    sse_msg += "\n\n";
-    auto it = clients_.begin();
-    while (it != clients_.end()) {
-        if (!send_frame_locked(it->fd.get(), *it, sse_msg)) {
-            close_client(*it);
-            it = clients_.erase(it);
-        } else {
-            ++it;
-        }
-    }
+    const std::string sse_msg = make_sse_event(latest_json_);
+    retain_clients_locked([&](Client& c) { return send_frame_locked(c.fd.get(), c, sse_msg); });
 }
 
 bool SseChannel::attach(int client_fd, std::string_view origin, int wake_fd,
@@ -211,7 +224,7 @@ bool SseChannel::attach(int client_fd, std::string_view origin, int wake_fd,
     // ScopedFd remains sole owner if any check fails or allocates/throws.
     Client cli;
     if (latest_json_ != init_json) {
-        const std::string delta_msg = "data: " + latest_json_ + "\n\n";
+        const std::string delta_msg = make_sse_event(latest_json_);
         if (!send_frame_locked(client_fd, cli, delta_msg)) {
             return false;
         }

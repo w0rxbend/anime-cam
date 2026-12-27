@@ -20,7 +20,8 @@ bool vulkan_device_usable(int index);
 std::string vulkan_device_name(int index);
 
 // Release ncnn's global Vulkan instance. Call once at process exit, after every
-// FaceDetector / Stylizer has been destroyed. Safe to call when never created.
+// FaceDetector / Stylizer / PersonSegmenter has been destroyed. Safe to call when never
+// created.
 void shutdown_vulkan();
 
 } // namespace acam

@@ -3,6 +3,7 @@
 #include "server/socket_io.hpp"
 
 #include <array>
+#include <chrono>
 #include <cstdio>
 #include <exception>
 #include <new>
@@ -15,8 +16,19 @@ namespace acam {
 namespace {
 
 constexpr size_t kMaxMjpegClients = 12;
+// How long a stream worker waits for a frame before checking whether its peer went away.
+constexpr auto kClientFrameWait = std::chrono::milliseconds(200);
 
 } // namespace
+
+bool MjpegChannel::has_frame_after_locked(uint64_t seen_seq) const {
+    return jpeg_seq_ != seen_seq && latest_jpeg_ && !latest_jpeg_->empty();
+}
+
+bool MjpegChannel::latest_frame_is_fresh_locked(std::chrono::steady_clock::time_point now) const {
+    return latest_jpeg_at_ != std::chrono::steady_clock::time_point{} &&
+           (now - latest_jpeg_at_) <= kSnapshotFreshnessWindow;
+}
 
 void MjpegChannel::clear_idle_frame_locked(bool only_if_stale) {
     if (active_clients_.load() != 0 || pending_snapshots_.load() != 0) {
@@ -25,9 +37,7 @@ void MjpegChannel::clear_idle_frame_locked(bool only_if_stale) {
     if (!latest_jpeg_) {
         return;
     }
-    if (only_if_stale &&
-        latest_jpeg_at_ != std::chrono::steady_clock::time_point{} &&
-        (std::chrono::steady_clock::now() - latest_jpeg_at_) <= kSnapshotFreshnessWindow) {
+    if (only_if_stale && latest_frame_is_fresh_locked(std::chrono::steady_clock::now())) {
         return;
     }
     latest_jpeg_.reset();
@@ -119,9 +129,7 @@ std::shared_ptr<const std::vector<uint8_t>> MjpegChannel::wait_snapshot(
 
     const auto now = std::chrono::steady_clock::now();
     const bool can_reuse =
-        latest_jpeg_ && !latest_jpeg_->empty() &&
-        latest_jpeg_at_ != std::chrono::steady_clock::time_point{} &&
-        (now - latest_jpeg_at_) <= kSnapshotFreshnessWindow;
+        latest_jpeg_ && !latest_jpeg_->empty() && latest_frame_is_fresh_locked(now);
     if (can_reuse) {
         auto jpg = latest_jpeg_;
         clear_idle_frame_locked(false);
@@ -140,11 +148,9 @@ std::shared_ptr<const std::vector<uint8_t>> MjpegChannel::wait_snapshot(
 
         const uint64_t start_seq = jpeg_seq_;
         cv_.wait_for(lk, timeout, [&] {
-            return !open_.load(std::memory_order_acquire) ||
-                   (jpeg_seq_ != start_seq && latest_jpeg_ && !latest_jpeg_->empty());
+            return !open_.load(std::memory_order_acquire) || has_frame_after_locked(start_seq);
         });
-        if (open_.load(std::memory_order_acquire) &&
-            jpeg_seq_ != start_seq && latest_jpeg_ && !latest_jpeg_->empty()) {
+        if (open_.load(std::memory_order_acquire) && has_frame_after_locked(start_seq)) {
             jpg = latest_jpeg_;
         }
     }
@@ -240,12 +246,11 @@ void MjpegChannel::client_loop(Client* client) {
             std::shared_ptr<const std::vector<uint8_t>> jpg;
             {
                 std::unique_lock<std::mutex> lk(mu_);
-                cv_.wait_for(lk, std::chrono::milliseconds(200), [&] {
-                    return !open_.load(std::memory_order_acquire) ||
-                           (jpeg_seq_ != last_seq && latest_jpeg_ && !latest_jpeg_->empty());
+                cv_.wait_for(lk, kClientFrameWait, [&] {
+                    return !open_.load(std::memory_order_acquire) || has_frame_after_locked(last_seq);
                 });
                 if (!open_.load(std::memory_order_acquire)) break;
-                if (jpeg_seq_ == last_seq || !latest_jpeg_ || latest_jpeg_->empty()) {
+                if (!has_frame_after_locked(last_seq)) {
                     lk.unlock();
                     if (peer_disconnected(client->fd.get())) break;
                     continue;

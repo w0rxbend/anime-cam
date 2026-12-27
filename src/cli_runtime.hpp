@@ -8,7 +8,6 @@
 #include "capture/v4l2_camera.hpp"
 #include "core/format_utils.hpp"
 
-#include <cstdlib>
 #include <filesystem>
 #include <functional>
 #include <iostream>
@@ -38,83 +37,11 @@ inline bool has_any_model_pair(const std::filesystem::path& dir) {
            model_pair_exists(dir, "scrfd_10g_kps");
 }
 
-// Environment that decides where models outside the binary are looked up
-// (a struct so tests can drive model_search_dirs() without touching the process).
-// An unset and an empty variable mean the same.
-struct ModelSearchEnv {
-    std::string anime_cam_models; // $ANIME_CAM_MODELS
-    std::string xdg_data_home;    // $XDG_DATA_HOME
-    std::string home;             // $HOME
-    std::string xdg_data_dirs;    // $XDG_DATA_DIRS (colon-separated)
-};
-
-inline ModelSearchEnv model_search_env_from_process() {
-    const auto get = [](const char* name) {
-        const char* value = std::getenv(name);
-        return std::string(value != nullptr ? value : "");
-    };
-    return ModelSearchEnv{get("ANIME_CAM_MODELS"), get("XDG_DATA_HOME"), get("HOME"), get("XDG_DATA_DIRS")};
-}
-
 // The executable's real path, or empty when it cannot be determined.
 inline std::filesystem::path current_exe_path() {
     std::error_code ec;
     std::filesystem::path exe = std::filesystem::canonical("/proc/self/exe", ec);
     return ec ? std::filesystem::path() : exe;
-}
-
-// Directories searched, in order, for a model that is not built into the binary
-// (optional external styles, or everything with --models-dir / without embedded
-// models). The first directory holding both <stem>.ncnn.param and .bin wins:
-//   1. `primary`: --models-dir, or the models directory found by find_models_dir()
-//   2. $ANIME_CAM_MODELS
-//   3. ${XDG_DATA_HOME:-$HOME/.local/share}/anime-cam/models
-//   4. <dir>/anime-cam/models for each <dir> of ${XDG_DATA_DIRS:-/usr/local/share:/usr/share}
-//   5. <exe dir>/../share/anime-cam/models
-// Relative XDG entries are ignored (as the XDG base directory specification
-// demands); duplicates are dropped.
-inline std::vector<std::string> model_search_dirs(const std::string& primary, const ModelSearchEnv& env,
-                                                  const std::filesystem::path& exe_path) {
-    namespace fs = std::filesystem;
-    std::vector<std::string> dirs;
-    const auto add = [&dirs](const fs::path& dir) {
-        if (dir.empty()) {
-            return;
-        }
-        std::string text = dir.lexically_normal().string();
-        while (text.size() > 1 && text.back() == '/') {
-            text.pop_back();
-        }
-        for (const std::string& have : dirs) {
-            if (have == text) {
-                return;
-            }
-        }
-        dirs.push_back(std::move(text));
-    };
-    const fs::path sub = fs::path("anime-cam") / "models";
-    add(primary);
-    add(env.anime_cam_models);
-    if (!env.xdg_data_home.empty() && fs::path(env.xdg_data_home).is_absolute()) {
-        add(fs::path(env.xdg_data_home) / sub);
-    } else if (!env.home.empty() && fs::path(env.home).is_absolute()) {
-        add(fs::path(env.home) / ".local" / "share" / sub);
-    }
-    const std::string data_dirs = env.xdg_data_dirs.empty() ? "/usr/local/share:/usr/share" : env.xdg_data_dirs;
-    size_t pos = 0;
-    while (pos <= data_dirs.size()) {
-        const size_t colon = data_dirs.find(':', pos);
-        const size_t end = colon == std::string::npos ? data_dirs.size() : colon;
-        const fs::path entry(data_dirs.substr(pos, end - pos));
-        if (entry.is_absolute()) {
-            add(entry / sub);
-        }
-        pos = end + 1;
-    }
-    if (!exe_path.empty()) {
-        add(exe_path.parent_path().parent_path() / "share" / sub);
-    }
-    return dirs;
 }
 
 // Resolution order: --models-dir, <exe dir>/models, <exe dir>/../models,
@@ -128,21 +55,11 @@ inline std::string find_models_dir(
         return cli_dir;
     }
 
-    std::vector<fs::path> candidates;
-    bool have_exe = false;
-    fs::path exe;
-    if (exe_path_override.has_value()) {
-        if (!exe_path_override->empty()) {
-            exe = *exe_path_override;
-            have_exe = true;
-        }
-    } else {
-        std::error_code ec;
-        exe = fs::canonical("/proc/self/exe", ec);
-        have_exe = !ec && !exe.empty();
-    }
+    // An empty path (given or detected) means "executable location unknown".
+    const fs::path exe = exe_path_override.has_value() ? *exe_path_override : current_exe_path();
 
-    if (have_exe) {
+    std::vector<fs::path> candidates;
+    if (!exe.empty()) {
         candidates.push_back(exe.parent_path() / "models");
         candidates.push_back(exe.parent_path().parent_path() / "models");
     } else if (argv0 != nullptr && argv0[0] != '\0') {
@@ -191,9 +108,9 @@ inline void print_devices(const std::vector<VideoDeviceInfo>& devs, std::ostream
     }
 }
 
-inline bool resolve_device_by_index(const std::vector<VideoDeviceInfo>& devs,
-                                    int idx,
-                                    std::string& chosen_path) {
+[[nodiscard]] inline bool resolve_device_by_index(const std::vector<VideoDeviceInfo>& devs,
+                                                  int idx,
+                                                  std::string& chosen_path) {
     for (const auto& d : devs) {
         if (d.index == idx) {
             chosen_path = d.path;
@@ -205,9 +122,9 @@ inline bool resolve_device_by_index(const std::vector<VideoDeviceInfo>& devs,
 
 // Case-insensitive substring match on the device name. Real cameras win over
 // loopback nodes; among equals the first listed device wins.
-inline bool resolve_device_by_name(const std::vector<VideoDeviceInfo>& devs,
-                                   std::string_view needle,
-                                   std::string& chosen_path) {
+[[nodiscard]] inline bool resolve_device_by_name(const std::vector<VideoDeviceInfo>& devs,
+                                                 std::string_view needle,
+                                                 std::string& chosen_path) {
     const std::string want = to_lower(trim(needle));
     if (want.empty()) {
         return false;
@@ -270,29 +187,31 @@ inline const VideoDeviceInfo* first_auto_selectable(const std::vector<VideoDevic
     return nullptr;
 }
 
-inline bool select_device_interactive(const std::vector<VideoDeviceInfo>& devs,
-                                      const VideoDeviceInfo& default_dev,
-                                      const DeviceSelectIO& io,
-                                      std::string& chosen_path,
-                                      std::string& err) {
+[[nodiscard]] inline bool select_device_interactive(const std::vector<VideoDeviceInfo>& devs,
+                                                    const VideoDeviceInfo& default_dev,
+                                                    const DeviceSelectIO& io,
+                                                    std::string& chosen_path,
+                                                    std::string& err) {
     std::ostream& out = io.out ? *io.out : std::cout;
-    auto is_stopped = [&]() -> bool {
+    const auto is_stopped = [&]() -> bool {
         return io.stop_requested && io.stop_requested();
+    };
+    // Ends the prompt line so whatever is printed next starts on a fresh one.
+    const auto fail_interrupted = [&]() -> bool {
+        out << "\n" << std::flush;
+        err = "Interrupted";
+        return false;
     };
 
     out << "Select device index [" << default_dev.index << "]: " << std::flush;
     if (is_stopped()) {
-        out << "\n" << std::flush;
-        err = "Interrupted";
-        return false;
+        return fail_interrupted();
     }
 
     if (io.wait_for_input) {
         const InputWaitStatus wait_status = io.wait_for_input();
         if (wait_status == InputWaitStatus::Interrupted || is_stopped()) {
-            out << "\n" << std::flush;
-            err = "Interrupted";
-            return false;
+            return fail_interrupted();
         }
         if (wait_status == InputWaitStatus::Error) {
             err = "Device selection aborted (poll error on stdin)";
@@ -303,17 +222,13 @@ inline bool select_device_interactive(const std::vector<VideoDeviceInfo>& devs,
     std::string line;
     if (!io.in || !std::getline(*io.in, line)) {
         if (is_stopped()) {
-            out << "\n" << std::flush;
-            err = "Interrupted";
-        } else {
-            err = "Device selection aborted (EOF or read error on stdin)";
+            return fail_interrupted();
         }
+        err = "Device selection aborted (EOF or read error on stdin)";
         return false;
     }
     if (is_stopped()) {
-        out << "\n" << std::flush;
-        err = "Interrupted";
-        return false;
+        return fail_interrupted();
     }
 
     const std::string trimmed = trim(line);
@@ -342,11 +257,11 @@ inline bool select_device_interactive(const std::vector<VideoDeviceInfo>& devs,
 //   "<text>"        case-insensitive substring of the device name
 //   ""              interactive prompt on a terminal, otherwise the first real
 //                   camera; v4l2loopback nodes are never picked implicitly
-inline bool select_device(std::string_view device_arg,
-                          const DeviceSelectIO& io,
-                          std::string& chosen_path,
-                          std::string& err) {
-    if (device_arg.rfind("/dev/", 0) == 0) {
+[[nodiscard]] inline bool select_device(std::string_view device_arg,
+                                        const DeviceSelectIO& io,
+                                        std::string& chosen_path,
+                                        std::string& err) {
+    if (device_arg.starts_with("/dev/")) {
         chosen_path = std::string(device_arg);
         return true;
     }

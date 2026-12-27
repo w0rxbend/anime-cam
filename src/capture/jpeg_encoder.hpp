@@ -24,7 +24,7 @@ public:
 
     // Encode an RGB24 frame into a JPEG byte vector. Reuses internal TurboJPEG compressor & buffer.
     // `quality` is clamped to 1..100. On failure `out` is left untouched.
-    bool encode_rgb(const uint8_t* rgb, int width, int height, int quality,
+    [[nodiscard]] bool encode_rgb(const uint8_t* rgb, int width, int height, int quality,
                     std::vector<uint8_t>& out, std::string& err,
                     JpegSubsampling subsampling = JpegSubsampling::S444);
 

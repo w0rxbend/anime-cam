@@ -62,13 +62,13 @@ struct SendContext {
     std::chrono::steady_clock::time_point deadline;
 };
 
-PollWaitStatus wait_fd_until(int fd, short events, const SendContext& ctx);
-bool send_iov_all_until(int fd, iovec* iov, size_t iov_count, const SendContext& ctx);
-bool send_all_until(int fd, std::string_view payload, const SendContext& ctx);
-bool send_all_cancellable(int fd, std::string_view payload,
+[[nodiscard]] PollWaitStatus wait_fd_until(int fd, short events, const SendContext& ctx);
+[[nodiscard]] bool send_iov_all_until(int fd, iovec* iov, size_t iov_count, const SendContext& ctx);
+[[nodiscard]] bool send_all_until(int fd, std::string_view payload, const SendContext& ctx);
+[[nodiscard]] bool send_all_cancellable(int fd, std::string_view payload,
                           int wake_fd, const std::atomic<bool>& running,
                           std::chrono::milliseconds timeout = kSocketSendTimeout);
 void graceful_close_http_socket(int fd, const std::atomic<bool>& running);
-bool peer_disconnected(int fd);
+[[nodiscard]] bool peer_disconnected(int fd);
 
 } // namespace acam

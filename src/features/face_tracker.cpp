@@ -2,16 +2,18 @@
 
 #include <algorithm>
 #include <cmath>
-#include <limits>
+#include <numbers>
 
 namespace acam {
 
 namespace {
 
-constexpr double kPi = 3.14159265358979323846;
+constexpr double kPi = std::numbers::pi;
 constexpr double kNominalDtSec = 1.0 / 30.0;
 constexpr double kMaxDtSec = 0.25; // filter step is clamped to this
 constexpr int kMaxFrameDim = 16384;
+// Two successive challenger boxes overlapping by more than this are the same face.
+constexpr double kChallengerIou = 0.1;
 
 float finite_or(float v, float fallback, float lo, float hi) {
     if (!std::isfinite(v)) {
@@ -22,6 +24,16 @@ float finite_or(float v, float fallback, float lo, float hi) {
 
 int64_t clamp_ms(int64_t v, int64_t lo, int64_t hi) {
     return std::clamp(v, lo, hi);
+}
+
+// Milliseconds from `since` to `now`, 0 when the clock went backwards. Unsigned
+// subtraction: no overflow even for extreme timestamps.
+uint64_t elapsed_ms(int64_t now, int64_t since) {
+    return now >= since ? static_cast<uint64_t>(now) - static_cast<uint64_t>(since) : 0;
+}
+
+double box_area(const FaceObservation& f) {
+    return static_cast<double>(f.w) * static_cast<double>(f.h);
 }
 
 FaceTrackerConfig sanitize(const FaceTrackerConfig& in) {
@@ -62,16 +74,6 @@ bool usable(const FaceObservation& f) {
     return true;
 }
 
-double iou(double ax, double ay, double aw, double ah, double bx, double by, double bw, double bh) {
-    const double x0 = std::max(ax, bx);
-    const double y0 = std::max(ay, by);
-    const double x1 = std::min(ax + aw, bx + bw);
-    const double y1 = std::min(ay + ah, by + bh);
-    const double inter = std::max(0.0, x1 - x0) * std::max(0.0, y1 - y0);
-    const double uni = aw * ah + bw * bh - inter;
-    return uni > 0.0 ? inter / uni : 0.0;
-}
-
 // Backlash: move `out` towards `target` only by the amount the distance exceeds
 // `radius`, so jitter smaller than the radius leaves `out` bit-identical.
 void backlash(double& out, double target, double radius) {
@@ -94,6 +96,20 @@ void backlash2(double& ox, double& oy, double tx, double ty, double radius) {
 }
 
 } // namespace
+
+FaceTracker::Box FaceTracker::box_of(const FaceObservation& obs) {
+    return Box{obs.x, obs.y, obs.w, obs.h};
+}
+
+double FaceTracker::iou(const Box& a, const Box& b) {
+    const double x0 = std::max(a.x, b.x);
+    const double y0 = std::max(a.y, b.y);
+    const double x1 = std::min(a.x + a.w, b.x + b.w);
+    const double y1 = std::min(a.y + a.h, b.y + b.h);
+    const double inter = std::max(0.0, x1 - x0) * std::max(0.0, y1 - y0);
+    const double uni = a.w * a.h + b.w * b.h - inter;
+    return uni > 0.0 ? inter / uni : 0.0;
+}
 
 FaceTracker::FaceTracker(const FaceTrackerConfig& cfg, const CropSpec& crop)
     : cfg_(sanitize(cfg)), crop_(crop) {}
@@ -123,7 +139,7 @@ void FaceTracker::reset() {
     lost_since_ms_ = 0;
     last_pose_ms_ = 0;
     fade_ = 0.0;
-    box_x_ = box_y_ = box_w_ = box_h_ = 0.0;
+    box_ = Box{};
     has_challenger_ = false;
     challenger_since_ms_ = 0;
     fx_.reset();
@@ -135,6 +151,12 @@ void FaceTracker::reset() {
     frame_to_crop_ = Affine{};
     has_transform_ = false;
     // track_id_ keeps counting so ids stay unique for the tracker's lifetime.
+}
+
+void FaceTracker::restart_at(int64_t now_ms) {
+    reset();
+    has_time_ = true;
+    last_ms_ = now_ms;
 }
 
 double FaceTracker::begin_frame(int frame_w, int frame_h, int64_t now_ms) {
@@ -159,12 +181,9 @@ double FaceTracker::begin_frame(int frame_w, int frame_h, int64_t now_ms) {
         challenger_since_ms_ = std::min(challenger_since_ms_, now_ms);
         return 0.0;
     }
-    // Unsigned subtraction: no overflow even for extreme timestamps.
-    const uint64_t gap = static_cast<uint64_t>(now_ms) - static_cast<uint64_t>(last_ms_);
+    const uint64_t gap = elapsed_ms(now_ms, last_ms_);
     if (gap > static_cast<uint64_t>(cfg_.reset_gap_ms)) {
-        reset();
-        has_time_ = true;
-        last_ms_ = now_ms;
+        restart_at(now_ms);
         return 0.0;
     }
     last_ms_ = now_ms;
@@ -172,19 +191,20 @@ double FaceTracker::begin_frame(int frame_w, int frame_h, int64_t now_ms) {
 }
 
 void FaceTracker::remember_box(const FaceObservation& obs) {
-    box_x_ = obs.x;
-    box_y_ = obs.y;
-    box_w_ = obs.w;
-    box_h_ = obs.h;
+    box_ = box_of(obs);
 }
 
-void FaceTracker::adopt(const FaceObservation& obs, const CropPose& pose, int64_t now_ms) {
-    last_pose_ms_ = now_ms;
+void FaceTracker::snap_to(const CropPose& pose) {
     fx_.reset(pose.cx);
     fy_.reset(pose.cy);
     fscale_.reset(pose.log_scale);
     frot_.reset(pose.rotation);
     out_ = pose;
+}
+
+void FaceTracker::adopt(const FaceObservation& obs, const CropPose& pose, int64_t now_ms) {
+    last_pose_ms_ = now_ms;
+    snap_to(pose);
     remember_box(obs);
     has_challenger_ = false;
     snap_ = false;
@@ -198,17 +218,11 @@ void FaceTracker::follow(const FaceObservation& obs, const CropPose& pose, int64
     remember_box(obs);
     // Time since the previous detection pass (not the previous frame: with
     // --detect-every N the filter only steps every Nth frame).
-    const double dt_sec = now_ms > last_pose_ms_
-        ? static_cast<double>(static_cast<uint64_t>(now_ms) - static_cast<uint64_t>(last_pose_ms_)) / 1000.0
-        : 0.0;
+    const double dt_sec = static_cast<double>(elapsed_ms(now_ms, last_pose_ms_)) / 1000.0;
     last_pose_ms_ = now_ms;
     const double s = static_cast<double>(cfg_.smoothing);
     if (s <= 0.0) {
-        fx_.reset(pose.cx);
-        fy_.reset(pose.cy);
-        fscale_.reset(pose.log_scale);
-        frot_.reset(pose.rotation);
-        out_ = pose;
+        snap_to(pose);
         return;
     }
     const double dt = std::clamp(dt_sec > 0.0 ? dt_sec : kNominalDtSec, 1.0e-3, kMaxDtSec);
@@ -257,11 +271,8 @@ void FaceTracker::step_fade(double dt_sec, int64_t now_ms) {
     bool want_visible = has_track_ && has_transform_;
     bool holding = false;
     if (has_track_ && missed_) {
-        const uint64_t lost_for = now_ms >= lost_since_ms_
-            ? static_cast<uint64_t>(now_ms) - static_cast<uint64_t>(lost_since_ms_)
-            : 0;
         holding = true;
-        if (lost_for > static_cast<uint64_t>(cfg_.hold_ms)) {
+        if (elapsed_ms(now_ms, lost_since_ms_) > static_cast<uint64_t>(cfg_.hold_ms)) {
             want_visible = false;
         }
     }
@@ -304,10 +315,10 @@ TrackedFace FaceTracker::make_result() const {
     r.center = Vec2{static_cast<float>(out_.cx), static_cast<float>(out_.cy)};
     r.scale = static_cast<float>(std::exp(out_.log_scale));
     r.rotation = static_cast<float>(out_.rotation);
-    r.box_x = static_cast<float>(box_x_);
-    r.box_y = static_cast<float>(box_y_);
-    r.box_w = static_cast<float>(box_w_);
-    r.box_h = static_cast<float>(box_h_);
+    r.box_x = static_cast<float>(box_.x);
+    r.box_y = static_cast<float>(box_.y);
+    r.box_w = static_cast<float>(box_.w);
+    r.box_h = static_cast<float>(box_.h);
     return r;
 }
 
@@ -317,21 +328,23 @@ TrackedFace FaceTracker::advance(int frame_w, int frame_h, int64_t now_ms) {
     return make_result();
 }
 
-TrackedFace FaceTracker::update(std::span<const FaceObservation> faces, int frame_w, int frame_h, int64_t now_ms) {
-    const double dt = begin_frame(frame_w, frame_h, now_ms);
-
-    // Largest usable face overall, the best continuation of the current track,
-    // and the largest usable face that is not that continuation.
+// What one detection pass offers the tracker: the largest usable face overall
+// and the best continuation of the current track (null when there is none).
+struct FaceTracker::Candidates {
     const FaceObservation* largest = nullptr;
     double largest_area = 0.0;
-    const FaceObservation* match = nullptr;
-    double match_score = -1.0;
-    CropPose match_pose{};
     CropPose largest_pose{};
+    const FaceObservation* match = nullptr;
+    CropPose match_pose{};
+};
 
-    const double tcx = box_x_ + box_w_ * 0.5;
-    const double tcy = box_y_ + box_h_ * 0.5;
-    const double tsize = std::max(box_w_, box_h_);
+FaceTracker::Candidates FaceTracker::select_candidates(std::span<const FaceObservation> faces) const {
+    Candidates found;
+    double match_score = -1.0;
+
+    const double tcx = box_.x + box_.w * 0.5;
+    const double tcy = box_.y + box_.h * 0.5;
+    const double tsize = std::max(box_.w, box_.h);
 
     for (const FaceObservation& f : faces) {
         if (!usable(f)) {
@@ -341,66 +354,68 @@ TrackedFace FaceTracker::update(std::span<const FaceObservation> faces, int fram
         if (!crop_pose(crop_, f.landmarks, pose)) {
             continue;
         }
-        const double area = static_cast<double>(f.w) * static_cast<double>(f.h);
-        if (largest == nullptr || area > largest_area) {
-            largest = &f;
-            largest_area = area;
-            largest_pose = pose;
+        const double area = box_area(f);
+        if (found.largest == nullptr || area > found.largest_area) {
+            found.largest = &f;
+            found.largest_area = area;
+            found.largest_pose = pose;
         }
         if (has_track_) {
-            const double overlap = iou(box_x_, box_y_, box_w_, box_h_, f.x, f.y, f.w, f.h);
+            const double overlap = iou(box_, box_of(f));
             const double dist = std::hypot(f.x + f.w * 0.5 - tcx, f.y + f.h * 0.5 - tcy);
             const double reach = static_cast<double>(cfg_.match_center) * tsize;
             const bool near = tsize > 0.0 && dist <= reach;
             if (overlap >= static_cast<double>(cfg_.match_iou) || near) {
                 const double score = overlap + (reach > 0.0 ? std::max(0.0, 1.0 - dist / reach) : 0.0);
                 if (score > match_score) {
-                    match = &f;
+                    found.match = &f;
                     match_score = score;
-                    match_pose = pose;
+                    found.match_pose = pose;
                 }
             }
         }
     }
+    return found;
+}
+
+bool FaceTracker::challenge(const FaceObservation& challenger, const CropPose& pose, int64_t now_ms) {
+    const Box box = box_of(challenger);
+    const bool same = has_challenger_ && iou(challenger_box_, box) > kChallengerIou;
+    if (!same) {
+        has_challenger_ = true;
+        challenger_since_ms_ = now_ms;
+    }
+    challenger_box_ = box;
+    if (elapsed_ms(now_ms, challenger_since_ms_) < static_cast<uint64_t>(cfg_.switch_after_ms)) {
+        return false;
+    }
+    has_track_ = false; // new id
+    adopt(challenger, pose, now_ms);
+    return true;
+}
+
+TrackedFace FaceTracker::update(std::span<const FaceObservation> faces, int frame_w, int frame_h, int64_t now_ms) {
+    const double dt = begin_frame(frame_w, frame_h, now_ms);
+
+    const Candidates found = select_candidates(faces);
+    const FaceObservation* const largest = found.largest;
+    const FaceObservation* const match = found.match;
 
     if (has_track_ && match != nullptr) {
         // Does a clearly bigger face deserve to take over?
-        const FaceObservation* challenger = nullptr;
-        CropPose challenger_pose{};
-        const double match_area = static_cast<double>(match->w) * static_cast<double>(match->h);
-        if (largest != match && largest != nullptr &&
-            largest_area > match_area * static_cast<double>(cfg_.switch_area_ratio)) {
-            challenger = largest;
-            challenger_pose = largest_pose;
-        }
+        const bool challenged = largest != match && largest != nullptr &&
+            found.largest_area > box_area(*match) * static_cast<double>(cfg_.switch_area_ratio);
         bool switched = false;
-        if (challenger != nullptr) {
-            const bool same = has_challenger_ &&
-                iou(chal_x_, chal_y_, chal_w_, chal_h_, challenger->x, challenger->y, challenger->w, challenger->h) > 0.1;
-            if (!same) {
-                has_challenger_ = true;
-                challenger_since_ms_ = now_ms;
-            }
-            chal_x_ = challenger->x;
-            chal_y_ = challenger->y;
-            chal_w_ = challenger->w;
-            chal_h_ = challenger->h;
-            const uint64_t since = now_ms >= challenger_since_ms_
-                ? static_cast<uint64_t>(now_ms) - static_cast<uint64_t>(challenger_since_ms_)
-                : 0;
-            if (since >= static_cast<uint64_t>(cfg_.switch_after_ms)) {
-                has_track_ = false; // new id
-                adopt(*challenger, challenger_pose, now_ms);
-                switched = true;
-            }
+        if (challenged) {
+            switched = challenge(*largest, found.largest_pose, now_ms);
         } else {
             has_challenger_ = false;
         }
         if (!switched) {
             if (snap_ || !fx_.initialized()) {
-                adopt(*match, match_pose, now_ms);
+                adopt(*match, found.match_pose, now_ms);
             } else {
-                follow(*match, match_pose, now_ms);
+                follow(*match, found.match_pose, now_ms);
             }
         }
         missed_ = false;
@@ -411,16 +426,13 @@ TrackedFace FaceTracker::update(std::span<const FaceObservation> faces, int fram
             missed_ = true;
             lost_since_ms_ = now_ms;
         }
-        const uint64_t lost_for = now_ms >= lost_since_ms_
-            ? static_cast<uint64_t>(now_ms) - static_cast<uint64_t>(lost_since_ms_)
-            : 0;
-        if (largest != nullptr && lost_for > static_cast<uint64_t>(cfg_.hold_ms)) {
+        if (largest != nullptr && elapsed_ms(now_ms, lost_since_ms_) > static_cast<uint64_t>(cfg_.hold_ms)) {
             has_track_ = false; // new id
-            adopt(*largest, largest_pose, now_ms);
+            adopt(*largest, found.largest_pose, now_ms);
             missed_ = false;
         }
     } else if (largest != nullptr) {
-        adopt(*largest, largest_pose, now_ms);
+        adopt(*largest, found.largest_pose, now_ms);
         missed_ = false;
     }
 
@@ -428,9 +440,7 @@ TrackedFace FaceTracker::update(std::span<const FaceObservation> faces, int fram
         has_transform_ = pose_to_transforms(out_, crop_.size, crop_to_frame_, frame_to_crop_);
         if (!has_transform_) {
             // Should be unreachable (poses are validated); never emit garbage.
-            reset();
-            has_time_ = true;
-            last_ms_ = now_ms;
+            restart_at(now_ms);
         }
     }
 

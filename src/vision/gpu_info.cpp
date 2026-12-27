@@ -1,5 +1,7 @@
 #include "vision/gpu_info.hpp"
 
+#include "vision/ncnn_loader.hpp"
+
 #include "platform.h"
 #if NCNN_VULKAN
 #include "gpu.h"
@@ -23,8 +25,8 @@ int vulkan_default_device() {
 
 bool vulkan_device_usable(int index) {
     if (index < 0) return false; // before touching the Vulkan loader
-    if (index >= vulkan_device_count()) return false;
-    return ncnn::get_gpu_info(index).type() != 3; // 3 = CPU / software rasterizer (llvmpipe)
+    // Same rule as the loader's backend choice, so "usable" here means "will be used" there.
+    return is_hardware_vulkan_device(index, vulkan_device_count());
 }
 
 std::string vulkan_device_name(int index) {

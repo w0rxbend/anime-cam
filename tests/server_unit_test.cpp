@@ -4,7 +4,8 @@
 #include "server/socket_io.hpp"
 #include "server/sse_channel.hpp"
 #include "server/web/camera_page.hpp"
-#include "test_macros.hpp"
+#include "server/web/help_page.hpp"
+#include "test_http_helpers.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -12,8 +13,6 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
-#include <cstring>
-#include <dirent.h>
 #include <fcntl.h>
 #include <iostream>
 #include <optional>
@@ -31,29 +30,8 @@ namespace {
 
 using namespace acam;
 
-std::string recv_until_double_lf(int fd) {
-    std::string out;
-    char buf[2048];
-    for (int i = 0; i < 16 && out.find("\n\n") == std::string::npos; ++i) {
-        const ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
-        if (n <= 0) break;
-        out.append(buf, static_cast<size_t>(n));
-    }
-    return out;
-}
-
-size_t count_open_fds() {
-    DIR* dp = ::opendir("/proc/self/fd");
-    CHECK(dp != nullptr);
-    size_t count = 0;
-    while (dirent* ent = ::readdir(dp)) {
-        if (std::strcmp(ent->d_name, ".") != 0 && std::strcmp(ent->d_name, "..") != 0) {
-            ++count;
-        }
-    }
-    ::closedir(dp);
-    return count;
-}
+using test_http::count_open_fds;
+using test_http::recv_until_double_lf;
 
 size_t count_substring_occurrences(std::string_view haystack, std::string_view needle) {
     if (needle.empty()) return 0;
@@ -439,13 +417,25 @@ void test_embedded_camera_page_contract() {
     CHECK(html.find("region ${ctl.region}") != std::string_view::npos);
     CHECK(html.find("st.region === \"face\" || st.region === \"eyes\"") != std::string_view::npos);
 
+    // Virtual background ('b' cycles the names of /api/status) and face smoothing ('g').
+    CHECK(html.find("e.key === \"b\"") != std::string_view::npos);
+    CHECK(html.find("sendControl(\"backdrop\", ctl.backdrop)") != std::string_view::npos);
+    CHECK(html.find("Array.isArray(info.backdrops)") != std::string_view::npos);
+    CHECK(html.find("e.key === \"g\"") != std::string_view::npos);
+    CHECK(html.find("sendControl(\"beauty\", next.toFixed(1))") != std::string_view::npos);
+    CHECK(html.find("backdrop ${ctl.backdrop}") != std::string_view::npos);
+    CHECK(html.find("typeof st.beauty === \"number\"") != std::string_view::npos);
+    CHECK(html.find("b backdrop · g smoothing") != std::string_view::npos);
+
     // Transparent OBS Browser Source layout and URL parameters
     CHECK(html.find("background: transparent !important;") != std::string_view::npos);
     CHECK(html.find("object-fit: cover;") != std::string_view::npos);
     CHECK(html.find("#cam.contain { object-fit: contain; }") != std::string_view::npos);
-    CHECK(html.find("#cam.mirror { transform: scaleX(-1); }") != std::string_view::npos);
+    CHECK(html.find("#cam.flip { transform: scaleX(-1); }") != std::string_view::npos);
     CHECK(html.find("params.get(\"fit\") === \"contain\"") != std::string_view::npos);
-    CHECK(html.find("params.get(\"mirror\") === \"1\"") != std::string_view::npos);
+    // ?mirror= is a pipeline setting now (sent to /api/control); the CSS flip is ?flip=1.
+    CHECK(html.find("params.get(\"flip\") === \"1\"") != std::string_view::npos);
+    CHECK(html.find("params.get(\"mirror\")") == std::string_view::npos);
     CHECK(html.find("params.get(\"debug\") === \"1\"") != std::string_view::npos);
 
     // Generation-guarded MJPEG reconnect/backoff and hidden-tab pause
@@ -490,6 +480,81 @@ void test_embedded_camera_page_contract() {
     }
     CHECK(html.find("info.styles") != std::string_view::npos);
     CHECK(html.find("/^[A-Za-z0-9_.-]{1,64}$/") != std::string_view::npos);
+}
+
+// The camera page configures the pipeline from its own address.
+void test_camera_page_url_settings_contract() {
+    const std::string_view html = kCameraPageHtml;
+
+    // Every POST /api/control parameter can be given in the URL, under the same name.
+    const size_t keys_at = html.find("const CONTROL_KEYS = [");
+    CHECK(keys_at != std::string_view::npos);
+    const std::string_view keys = html.substr(keys_at, html.find("];", keys_at) - keys_at);
+    size_t listed = 0;
+    for (std::string_view key : {"style", "region", "strength", "stylize", "background", "backdrop", "beauty",
+                                 "beauty_detail", "mirror"}) {
+        CHECK(keys.find("\"" + std::string(key) + "\"") != std::string_view::npos);
+        ControlRequest parsed;
+        CHECK(parse_control_query(std::string(key) + "=1", parsed)); // "1" is valid for every one of them
+        ++listed;
+    }
+    CHECK(count_substring_occurrences(keys, "\"") == 2 * listed); // and nothing the server would refuse
+    // Page-only options, with their allowed values.
+    CHECK(html.find("[\"fit\", [\"cover\", \"contain\"]]") != std::string_view::npos);
+    CHECK(html.find("[\"flip\", [\"0\", \"1\"]]") != std::string_view::npos);
+    CHECK(html.find("[\"debug\", [\"0\", \"1\"]]") != std::string_view::npos);
+
+    // /camera/<style> is the style setting; read from the address by the page itself.
+    CHECK(html.find("/^\\/camera\\/([A-Za-z0-9_.-]{1,64})$/.exec(window.location.pathname)") !=
+          std::string_view::npos);
+    CHECK(html.find("urlSettings.set(\"style\", pathStyle[1]);") != std::string_view::npos);
+
+    // Values travel to the one validator unchanged, escaped; only ':' stays literal.
+    CHECK(html.find("encodeURIComponent(value).replace(/%3A/g, \":\")") != std::string_view::npos);
+    CHECK(html.find("function applyUrlSettings()") != std::string_view::npos);
+    CHECK(html.find("return postControl(pairs);") != std::string_view::npos);
+    CHECK(html.find("postControl([pair])") != std::string_view::npos); // per-value retry after a 400
+
+    // Sent once per server run (load, restart), never on a timer: no loop between two sources.
+    CHECK(html.find("typeof info.instance === \"string\"") != std::string_view::npos);
+    CHECK(html.find("if (instance === appliedInstance) return;") != std::string_view::npos);
+    CHECK(count_substring_occurrences(html, "applyUrlSettings()") == 2); // definition + that one call
+    CHECK(html.find("setInterval") == std::string_view::npos);
+
+    // Problems are shown in the debug HUD only, as text.
+    CHECK(html.find("urlNotes.map((note) => `url: ${note}\\n`)") != std::string_view::npos);
+    CHECK(html.find("ignored (invalid value)") != std::string_view::npos);
+    CHECK(html.find("serverNote = st.rejected_note;") != std::string_view::npos);
+    CHECK(html.find("st.loading === true ? \" (loading)\" : \"\"") != std::string_view::npos);
+    CHECK(html.find("unknown parameter") != std::string_view::npos);
+}
+
+void test_embedded_help_page_contract() {
+    const std::string_view html = kHelpPageHtml;
+    CHECK(html.starts_with("<!doctype html>"));
+    CHECK(html.find("</html>") != std::string_view::npos);
+    CHECK(html.size() < 64 * 1024);
+    for (std::string_view forbidden : {"http://", "https://", "//cdn", "<link", "<iframe", "<object", "<embed",
+                                       "@import", "url(", "eval(", "new Function", "javascript:",
+                                       "<script src", "innerHTML", "document.write", "WebSocket",
+                                       "onclick=", "onload=", "onerror=", "method: \"POST\""}) {
+        CHECK(html.find(forbidden) == std::string_view::npos);
+    }
+    CHECK(count_substring_occurrences(html, "<script>") == 1);
+    CHECK(count_substring_occurrences(html, "<style>") == 1);
+
+    // Style addresses are built from /api/status and the page's own origin.
+    CHECK(html.find("fetch(\"/api/status\"") != std::string_view::npos);
+    CHECK(html.find("origin + \"/camera/\" + style") != std::string_view::npos);
+    CHECK(html.find("input.value = url;") != std::string_view::npos);
+
+    // The table names every URL parameter of the camera page.
+    for (std::string_view param : {"style", "region", "strength", "stylize", "background", "backdrop", "beauty",
+                                   "beauty_detail", "mirror", "fit", "flip", "debug"}) {
+        CHECK(html.find("<td class=\"name\"><code>" + std::string(param) + "</code></td>") !=
+              std::string_view::npos);
+    }
+    CHECK(count_substring_occurrences(html, "<td class=\"name\">") == 12);
 }
 
 void test_socket_io_primitives() {
@@ -1662,6 +1727,8 @@ void test_mjpeg_channel_unit() {
 int main() {
     test_http_protocol_helpers();
     test_embedded_camera_page_contract();
+    test_camera_page_url_settings_contract();
+    test_embedded_help_page_contract();
     test_socket_io_primitives();
     test_sse_channel_unit();
     test_mjpeg_channel_unit();

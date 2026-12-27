@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.20)
 if(POLICY CMP0135)
     cmake_policy(SET CMP0135 NEW)
 endif()
-project(anime-cam VERSION 0.1.0 LANGUAGES C CXX ASM)
+project(anime-cam VERSION 0.2.0 LANGUAGES C CXX ASM)
 
 if(NOT DEFINED ANIMECAM_VERSION OR ANIMECAM_VERSION STREQUAL "")
     set(ANIMECAM_VERSION "${PROJECT_VERSION}")
@@ -27,17 +27,15 @@ endif()
 # The style registry (src/features/style_registry.cpp) names the stylizer stems.
 set(ANIMECAM_EMBED_MODEL_NAMES
     scrfd_2.5g_kps
-    dctnet_anime_h
-    dctnet_anime_bg
     dctnet_3d_h
     dctnet_handdrawn_h
     dctnet_handdrawn_bg
     dctnet_sketch_h
     dctnet_artstyle_h
-    dctnet_design_h
-    dctnet_design_bg
     dctnet_illustration_h
     face_paint_512_v2
+    matting_large
+    pphumanseg
 )
 # Raw binary assets embedded next to the models: "<name>=<path relative to the source dir>".
 set(ANIMECAM_EMBED_ASSETS
@@ -260,9 +258,12 @@ add_library(animecam_vision STATIC
     src/vision/face_detector.cpp
     src/vision/stylizer.cpp
     src/vision/gpu_info.cpp
+    src/vision/person_segmenter.cpp
 )
 target_include_directories(animecam_vision PUBLIC src)
-target_link_libraries(animecam_vision PUBLIC ncnn Threads::Threads)
+# person_segmenter.cpp uses parallel_for and the image resizers of animecam_features
+# (which needs nothing from here, so the static-library order has no cycle).
+target_link_libraries(animecam_vision PUBLIC ncnn animecam_features Threads::Threads)
 animecam_apply_build_flags(animecam_vision INTERFACE)
 
 add_library(animecam_features STATIC
@@ -272,6 +273,8 @@ add_library(animecam_features STATIC
     src/features/face_tracker.cpp
     src/features/parallel_for.cpp
     src/features/image_ops.cpp
+    src/features/backdrop.cpp
+    src/features/skin_smooth.cpp
 )
 target_include_directories(animecam_features PUBLIC src)
 target_link_libraries(animecam_features PUBLIC Threads::Threads)
@@ -355,19 +358,14 @@ function(animecam_add_test name)
     if(ARG_WORKING_DIRECTORY)
         set_tests_properties(${name} PROPERTIES WORKING_DIRECTORY "${ARG_WORKING_DIRECTORY}")
     endif()
+    set_tests_properties(${name} PROPERTIES TIMEOUT 600)
     if(ANIMECAM_SANITIZERS)
         set_tests_properties(${name} PROPERTIES
-            TIMEOUT 600
             ENVIRONMENT "ASAN_OPTIONS=detect_leaks=1:halt_on_error=1:abort_on_error=1:detect_stack_use_after_return=1:strict_string_checks=1;UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1"
         )
     elseif(ANIMECAM_TSAN)
         set_tests_properties(${name} PROPERTIES
-            TIMEOUT 600
             ENVIRONMENT "TSAN_OPTIONS=halt_on_error=1:second_deadlock_stack=1"
-        )
-    else()
-        set_tests_properties(${name} PROPERTIES
-            TIMEOUT 600
         )
     endif()
     if(ARG_LABELS)
@@ -407,6 +405,19 @@ animecam_add_test(features_test
 animecam_add_test(eye_region_test
     LIBS animecam_features
     LABELS features tsan_safe
+)
+animecam_add_test(backdrop_test
+    LIBS animecam_features
+    LABELS features tsan_safe
+)
+animecam_add_test(skin_smooth_test
+    LIBS animecam_features
+    LABELS features tsan_safe
+)
+animecam_add_test(person_segmenter_test
+    LIBS animecam_vision animecam_features animecam_capture
+    DEFS ANIMECAM_MODELS_DIR="${CMAKE_CURRENT_SOURCE_DIR}/models"
+    LABELS vision
 )
 animecam_add_test(vision_test
     LIBS animecam_vision animecam_capture

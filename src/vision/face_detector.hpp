@@ -29,13 +29,13 @@ public:
 
     // `target_size` is the long-side inference resolution: clamped to 160..960 and rounded
     // to a multiple of 32.
-    bool load(FaceModelKind kind, const std::string& param_path, const std::string& bin_path,
+    [[nodiscard]] bool load(FaceModelKind kind, const std::string& param_path, const std::string& bin_path,
               const InferenceOptions& options, std::string& err, int target_size = 320);
 
     // Load model from a bounded embedded descriptor using param_size directly (no strnlen).
     // The weight buffer is referenced zero-copy: it must outlive this object and be at
     // least 4-byte aligned.
-    bool load_from_memory(FaceModelKind kind, const EmbeddedModelData& model,
+    [[nodiscard]] bool load_from_memory(FaceModelKind kind, const EmbeddedModelData& model,
                           const InferenceOptions& options, std::string& err, int target_size = 320);
 
     // Load model from in-memory buffers (e.g. embedded .rodata models).
@@ -44,16 +44,16 @@ public:
     // - bin_mem must remain valid for the entire lifetime of this FaceDetector (ncnn
     //   references weights zero-copy in place; static storage is recommended) and must
     //   be at least 4-byte aligned ((reinterpret_cast<uintptr_t>(bin_mem) % 4) == 0).
-    bool load_from_memory(FaceModelKind kind, const char* param_mem,
+    [[nodiscard]] bool load_from_memory(FaceModelKind kind, const char* param_mem,
                           const unsigned char* bin_mem, size_t bin_size,
                           const InferenceOptions& options, std::string& err, int target_size = 320);
 
     // Convenience overloads: default GPU device, fp16 on.
-    bool load(FaceModelKind kind, const std::string& param_path, const std::string& bin_path,
+    [[nodiscard]] bool load(FaceModelKind kind, const std::string& param_path, const std::string& bin_path,
               bool use_vulkan, int cpu_threads, std::string& err, int target_size = 320);
-    bool load_from_memory(FaceModelKind kind, const EmbeddedModelData& model,
+    [[nodiscard]] bool load_from_memory(FaceModelKind kind, const EmbeddedModelData& model,
                           bool use_vulkan, int cpu_threads, std::string& err, int target_size = 320);
-    bool load_from_memory(FaceModelKind kind, const char* param_mem,
+    [[nodiscard]] bool load_from_memory(FaceModelKind kind, const char* param_mem,
                           const unsigned char* bin_mem, size_t bin_size,
                           bool use_vulkan, int cpu_threads, std::string& err, int target_size = 320);
 
@@ -66,11 +66,13 @@ public:
     bool is_loaded() const { return loaded_; }
     bool uses_vulkan() const { return loaded_ && uses_vulkan_; }
     int target_size() const { return scrfd_target_size_; }
-    std::string model_name() const { return model_name_; }
-    std::string backend_label() const { return backend_label_; }
+    const std::string& model_name() const noexcept { return model_name_; }
+    const std::string& backend_label() const noexcept { return backend_label_; }
 
 private:
+    void reset_load_state();
     void prepare_metadata(FaceModelKind kind, int target_size);
+    bool finish_load(bool ok);
     bool probe_inference() const;
     std::vector<FaceBox> detect_scrfd(const uint8_t* rgb, int width, int height,
                                       float conf_thres, float nms_thres) const;

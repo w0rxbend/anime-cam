@@ -16,6 +16,7 @@
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <system_error>
 
 namespace acam {
 
@@ -150,39 +151,37 @@ inline void write_json_string(std::ostringstream& os, std::string_view sv) {
     os << '"';
 }
 
+namespace format_detail {
+
+template <class Int>
+[[nodiscard]] bool parse_strict_decimal(std::string_view val, Int& out) {
+    if (val.empty()) {
+        return false;
+    }
+    Int parsed = 0;
+    const char* const begin = val.data();
+    const char* const end = begin + val.size();
+    const auto [ptr, ec] = std::from_chars(begin, end, parsed, 10);
+    if (ec != std::errc{} || ptr != end) {
+        return false;
+    }
+    out = parsed;
+    return true;
+}
+
+} // namespace format_detail
+
 // Strict parsers: the whole string must be consumed, no leading '+' or
 // whitespace, no locale dependence. `out` is untouched on failure.
-inline bool parse_strict_int(std::string_view val, int& out) {
-    if (val.empty()) {
-        return false;
-    }
-    int parsed = 0;
-    const char* const begin = val.data();
-    const char* const end = begin + val.size();
-    const auto [ptr, ec] = std::from_chars(begin, end, parsed, 10);
-    if (ec != std::errc{} || ptr != end) {
-        return false;
-    }
-    out = parsed;
-    return true;
+[[nodiscard]] inline bool parse_strict_int(std::string_view val, int& out) {
+    return format_detail::parse_strict_decimal(val, out);
 }
 
-inline bool parse_strict_int64(std::string_view val, int64_t& out) {
-    if (val.empty()) {
-        return false;
-    }
-    int64_t parsed = 0;
-    const char* const begin = val.data();
-    const char* const end = begin + val.size();
-    const auto [ptr, ec] = std::from_chars(begin, end, parsed, 10);
-    if (ec != std::errc{} || ptr != end) {
-        return false;
-    }
-    out = parsed;
-    return true;
+[[nodiscard]] inline bool parse_strict_int64(std::string_view val, int64_t& out) {
+    return format_detail::parse_strict_decimal(val, out);
 }
 
-inline bool parse_strict_float(std::string_view val, float& out) {
+[[nodiscard]] inline bool parse_strict_float(std::string_view val, float& out) {
     if (val.empty()) {
         return false;
     }
@@ -198,7 +197,7 @@ inline bool parse_strict_float(std::string_view val, float& out) {
 }
 
 // Strict boolean for query/CLI values: exactly "0" or "1".
-inline bool parse_strict_bool01(std::string_view val, bool& out) {
+[[nodiscard]] inline bool parse_strict_bool01(std::string_view val, bool& out) {
     if (val == "1") {
         out = true;
         return true;

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "features/style_registry.hpp"
 #include "vision/embedded_models.hpp"
 #include "vision/types.hpp"
 
@@ -48,8 +49,8 @@ struct StylizerSpec {
 // same GPU). load*() must not race with anything on the same instance.
 class Stylizer {
 public:
-    static constexpr int kMinSide = 32;   // smallest accepted width/height
-    static constexpr int kMaxSide = 2048; // largest accepted width/height
+    static constexpr int kMinSide = kStyleMinSide; // smallest accepted width/height
+    static constexpr int kMaxSide = kStyleMaxSide; // largest accepted width/height
 
     Stylizer();
     ~Stylizer();
@@ -59,12 +60,12 @@ public:
 
     // Load from models/<name>.ncnn.{param,bin} style files. model_name() becomes the param
     // file stem (without ".ncnn.param" / ".param").
-    bool load(const std::string& param_path, const std::string& bin_path,
+    [[nodiscard]] bool load(const std::string& param_path, const std::string& bin_path,
               const StylizerSpec& spec, const InferenceOptions& options, std::string& err);
 
     // Load from an embedded model descriptor. The weight buffer is referenced zero-copy: it
     // must outlive this object and be at least 4-byte aligned (embedded models are).
-    bool load_from_memory(const EmbeddedModelData& model,
+    [[nodiscard]] bool load_from_memory(const EmbeddedModelData& model,
                           const StylizerSpec& spec, const InferenceOptions& options, std::string& err);
 
     // Stylize a tightly packed RGB24 image. `out_rgb` is resized to width * height * 3 and
@@ -72,12 +73,12 @@ public:
     // clamped to 0..255 and truncated like the reference pipelines). `rgb` and `out_rgb`
     // may be the same buffer. width/height must be multiples of spec.size_multiple within
     // kMinSide..kMaxSide. On failure returns false with `err` set and `out_rgb` untouched.
-    bool stylize(const uint8_t* rgb, int width, int height,
+    [[nodiscard]] bool stylize(const uint8_t* rgb, int width, int height,
                  std::vector<uint8_t>& out_rgb, std::string& err) const;
 
     // Run the warmup passes for one input size (3 on Vulkan, 1 on CPU) so the first live
     // frame of that size does not pay for allocator growth / first-use GPU work.
-    bool warmup(int width, int height, std::string& err);
+    [[nodiscard]] bool warmup(int width, int height, std::string& err);
 
     // Round `value` to the nearest size accepted by stylize() for this spec (>= kMinSide,
     // <= kMaxSide, multiple of size_multiple). Usable before load with an explicit multiple.
@@ -87,8 +88,8 @@ public:
     bool uses_vulkan() const { return loaded_ && uses_vulkan_; }
     bool uses_fp16() const { return loaded_ && uses_fp16_; }
     int size_multiple() const { return size_multiple_; }
-    std::string model_name() const { return model_name_; }
-    std::string backend_label() const { return backend_label_; }
+    const std::string& model_name() const noexcept { return model_name_; }
+    const std::string& backend_label() const noexcept { return backend_label_; }
 
 private:
     void reset();

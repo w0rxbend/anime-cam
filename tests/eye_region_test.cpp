@@ -1,24 +1,22 @@
 #include "features/eye_region.hpp"
 #include "features/face_align.hpp"
+#include "test_helpers.hpp"
 #include "test_macros.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
-#include <limits>
 #include <vector>
 
 using namespace acam;
 
 namespace {
 
-constexpr float kNaN = std::numeric_limits<float>::quiet_NaN();
-constexpr float kInf = std::numeric_limits<float>::infinity();
+using test_helpers::kInf;
+using test_helpers::kNaN;
 
-bool near(double a, double b, double tol) {
-    return std::fabs(a - b) <= tol;
-}
+using test_helpers::near;
 
 CropSpec dct_spec() {
     return CropSpec{StyleInfo::Crop::DctNet288, 288, 0.75f};

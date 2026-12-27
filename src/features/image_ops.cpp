@@ -4,20 +4,22 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <cstring>
 
 namespace acam {
 
 namespace {
 
-constexpr int kMaxDim = 16384;
 constexpr int kFracBits = 24;                 // sub-pixel precision of warp coordinates
 constexpr double kFracOne = 16777216.0;       // 2^24
 constexpr double kMaxCoord = 1.0e9;           // |source coordinate| limit (keeps int64 math exact)
-constexpr int kRowGrain = 16;                 // minimum rows per parallel task
+constexpr int kRowGrain = 16;                 // minimum rows per parallel task (resize, warps)
+constexpr int kMirrorRowGrain = 64;           // ... for the cheap per-row loops
+constexpr int kBlendRowGrain = 32;
 
 bool valid_image(const void* p, int w, int h, int stride, int channels) {
-    return p != nullptr && w > 0 && h > 0 && w <= kMaxDim && h <= kMaxDim &&
+    return p != nullptr && w > 0 && h > 0 && w <= kMaxImageSide && h <= kMaxImageSide &&
            stride >= w * channels;
 }
 
@@ -279,6 +281,12 @@ void tighten(int64_t u0, int64_t du, int lo, int hi, int& x0, int& x1) {
     }
 }
 
+// The 8 fractional bits below the integer part of a fixed-point coordinate: the
+// bilinear weight (0..255) of the next pixel.
+inline uint32_t frac8(int64_t coord) {
+    return static_cast<uint32_t>(coord >> (kFracBits - 8)) & 0xFFU;
+}
+
 struct Image3 {
     const uint8_t* data = nullptr;
     int w = 0;
@@ -291,8 +299,8 @@ struct Image3 {
 inline void sample_inside(const Image3& s, int64_t u, int64_t v, uint32_t out[3]) {
     const int iu = static_cast<int>(u >> kFracBits);
     const int iv = static_cast<int>(v >> kFracBits);
-    const uint32_t fu = static_cast<uint32_t>(u >> (kFracBits - 8)) & 0xFFU;
-    const uint32_t fv = static_cast<uint32_t>(v >> (kFracBits - 8)) & 0xFFU;
+    const uint32_t fu = frac8(u);
+    const uint32_t fv = frac8(v);
     const uint8_t* p = s.data + static_cast<ptrdiff_t>(iv) * s.stride + static_cast<ptrdiff_t>(iu) * 3;
     const uint8_t* q = p + s.stride;
     const uint32_t w00 = (256U - fu) * (256U - fv);
@@ -309,8 +317,8 @@ inline void sample_border(const Image3& s, int64_t u, int64_t v, BorderMode mode
                           uint32_t out[3]) {
     const int64_t iu = u >> kFracBits;
     const int64_t iv = v >> kFracBits;
-    const uint32_t fu = static_cast<uint32_t>(u >> (kFracBits - 8)) & 0xFFU;
-    const uint32_t fv = static_cast<uint32_t>(v >> (kFracBits - 8)) & 0xFFU;
+    const uint32_t fu = frac8(u);
+    const uint32_t fv = frac8(v);
     const uint8_t bc[3] = {border.c0, border.c1, border.c2};
     const uint8_t* taps[4];
     for (int k = 0; k < 4; ++k) {
@@ -354,12 +362,16 @@ void accumulate_row(const Image3& s, double u0, double v0, double du, double dv,
         x1 = x0;
     }
     uint32_t px[3];
-    for (int x = 0; x < x0; ++x) {
-        sample_border(s, fu0 + fdu * x, fv0 + fdv * x, mode, border, px);
-        acc[x * 3] += px[0];
-        acc[x * 3 + 1] += px[1];
-        acc[x * 3 + 2] += px[2];
-    }
+    // [0, x0) and [x1, dst_w): at least one tap may fall outside the source.
+    const auto border_run = [&](int xa, int xb) {
+        for (int x = xa; x < xb; ++x) {
+            sample_border(s, fu0 + fdu * x, fv0 + fdv * x, mode, border, px);
+            acc[x * 3] += px[0];
+            acc[x * 3 + 1] += px[1];
+            acc[x * 3 + 2] += px[2];
+        }
+    };
+    border_run(0, x0);
     int64_t u = fu0 + fdu * x0;
     int64_t v = fv0 + fdv * x0;
     for (int x = x0; x < x1; ++x) {
@@ -370,12 +382,99 @@ void accumulate_row(const Image3& s, double u0, double v0, double du, double dv,
         u += fdu;
         v += fdv;
     }
-    for (int x = x1; x < dst_w; ++x) {
-        sample_border(s, fu0 + fdu * x, fv0 + fdv * x, mode, border, px);
-        acc[x * 3] += px[0];
-        acc[x * 3 + 1] += px[1];
-        acc[x * 3 + 2] += px[2];
+    border_run(x1, dst_w);
+}
+
+// The alpha plane composite_face() pastes with: one byte per crop pixel, or no
+// plane at all (data == nullptr) for "255 everywhere inside the crop".
+struct CropMask {
+    const uint8_t* data = nullptr;
+    int stride = 0;
+    int w = 0; // crop size
+    int h = 0;
+};
+
+// Bilinear mask sample (0..255) with zero outside the crop.
+inline uint32_t mask_border(const CropMask& mask, int64_t u, int64_t v) {
+    const int64_t iu = u >> kFracBits;
+    const int64_t iv = v >> kFracBits;
+    const uint32_t fu = frac8(u);
+    const uint32_t fv = frac8(v);
+    const auto tap = [&mask](int64_t x, int64_t y) -> uint32_t {
+        if (x < 0 || y < 0 || x >= mask.w || y >= mask.h) {
+            return 0U;
+        }
+        return mask.data != nullptr ? mask.data[static_cast<ptrdiff_t>(y) * mask.stride + x] : 255U;
+    };
+    const uint32_t sum = tap(iu, iv) * (256U - fu) * (256U - fv) + tap(iu + 1, iv) * fu * (256U - fv) +
+                         tap(iu, iv + 1) * (256U - fu) * fv + tap(iu + 1, iv + 1) * fu * fv;
+    return (sum + 32768U) >> 16;
+}
+
+// Same with all four taps known to be inside the crop.
+inline uint32_t mask_inside(const CropMask& mask, int64_t u, int64_t v) {
+    if (mask.data == nullptr) {
+        return 255U;
     }
+    const int iu = static_cast<int>(u >> kFracBits);
+    const int iv = static_cast<int>(v >> kFracBits);
+    const uint32_t fu = frac8(u);
+    const uint32_t fv = frac8(v);
+    const uint8_t* p = mask.data + static_cast<ptrdiff_t>(iv) * mask.stride + iu;
+    const uint8_t* q = p + mask.stride;
+    const uint32_t sum = p[0] * (256U - fu) * (256U - fv) + p[1] * fu * (256U - fv) +
+                         q[0] * (256U - fu) * fv + q[1] * fu * fv;
+    return (sum + 32768U) >> 16;
+}
+
+// d = d + alpha * (px - d) for one pixel. px: 8.8 colour, m: mask 0..255,
+// gain: strength * fade as 0..256.
+inline void blend_pixel(uint8_t* d, const uint32_t px[3], uint32_t m, uint32_t gain) {
+    const uint32_t alpha = (m * gain * 257U + 32768U) >> 16; // 0..256
+    for (int c = 0; c < 3; ++c) {
+        const uint32_t s8 = (px[c] + 128U) >> 8;
+        d[c] = static_cast<uint8_t>((s8 * alpha + d[c] * (256U - alpha) + 128U) >> 8);
+    }
+}
+
+// Frame pixels a crop_w x crop_h crop can reach when pasted with `fwd`
+// (crop -> frame): the bounding box of the crop area widened by the one-pixel
+// bilinear fringe, i.e. crop coordinates (-1, crop_w) x (-1, crop_h), clipped to
+// the frame.
+enum class Footprint {
+    Invalid, // a corner does not map to a finite position
+    Empty,   // entirely outside the frame
+    Visible, // x0..y1 hold the inclusive-exclusive pixel box
+};
+
+Footprint crop_footprint(const Map& fwd, int crop_w, int crop_h, int frame_w, int frame_h,
+                         int& x0, int& x1, int& y0, int& y1) {
+    double min_x = 1e300, max_x = -1e300, min_y = 1e300, max_y = -1e300;
+    const double corners[4][2] = {
+        {-1.0, -1.0},
+        {static_cast<double>(crop_w), -1.0},
+        {-1.0, static_cast<double>(crop_h)},
+        {static_cast<double>(crop_w), static_cast<double>(crop_h)},
+    };
+    for (const auto& p : corners) {
+        const double x = fwd.a * p[0] + fwd.b * p[1] + fwd.tx;
+        const double y = fwd.c * p[0] + fwd.d * p[1] + fwd.ty;
+        if (!std::isfinite(x) || !std::isfinite(y)) {
+            return Footprint::Invalid;
+        }
+        min_x = std::min(min_x, x);
+        max_x = std::max(max_x, x);
+        min_y = std::min(min_y, y);
+        max_y = std::max(max_y, y);
+    }
+    if (max_x < 0.0 || max_y < 0.0 || min_x > frame_w - 1.0 || min_y > frame_h - 1.0) {
+        return Footprint::Empty;
+    }
+    x0 = static_cast<int>(std::max(0.0, std::ceil(min_x)));
+    x1 = static_cast<int>(std::min(static_cast<double>(frame_w - 1), std::floor(max_x))) + 1;
+    y0 = static_cast<int>(std::max(0.0, std::ceil(min_y)));
+    y1 = static_cast<int>(std::min(static_cast<double>(frame_h - 1), std::floor(max_y))) + 1;
+    return x1 > x0 && y1 > y0 ? Footprint::Visible : Footprint::Empty;
 }
 
 } // namespace
@@ -394,7 +493,7 @@ bool mirror_horizontal_rgb(uint8_t* img, int w, int h, int stride, int threads) 
     if (!valid_image(img, w, h, stride, 3)) {
         return false;
     }
-    parallel_for(0, h, threads, 64, [&](int y_lo, int y_hi) {
+    parallel_for(0, h, threads, kMirrorRowGrain, [&](int y_lo, int y_hi) {
         for (int y = y_lo; y < y_hi; ++y) {
             uint8_t* l = img + static_cast<ptrdiff_t>(y) * stride;
             uint8_t* r = l + static_cast<ptrdiff_t>(w - 1) * 3;
@@ -489,83 +588,24 @@ bool composite_face(uint8_t* frame, int frame_w, int frame_h, int frame_stride,
         return true;
     }
 
-    // Bounding box in the frame of the crop area widened by the one-pixel
-    // bilinear fringe: crop coordinates (-1, crop_w) x (-1, crop_h).
-    double min_x = 1e300, max_x = -1e300, min_y = 1e300, max_y = -1e300;
-    const double corners[4][2] = {
-        {-1.0, -1.0},
-        {static_cast<double>(crop_w), -1.0},
-        {-1.0, static_cast<double>(crop_h)},
-        {static_cast<double>(crop_w), static_cast<double>(crop_h)},
-    };
-    for (const auto& p : corners) {
-        const double x = fwd.a * p[0] + fwd.b * p[1] + fwd.tx;
-        const double y = fwd.c * p[0] + fwd.d * p[1] + fwd.ty;
-        if (!std::isfinite(x) || !std::isfinite(y)) {
-            return false;
-        }
-        min_x = std::min(min_x, x);
-        max_x = std::max(max_x, x);
-        min_y = std::min(min_y, y);
-        max_y = std::max(max_y, y);
-    }
-    if (max_x < 0.0 || max_y < 0.0 || min_x > frame_w - 1.0 || min_y > frame_h - 1.0) {
-        return true; // entirely outside the frame
-    }
-    const int bx0 = static_cast<int>(std::max(0.0, std::ceil(min_x)));
-    const int bx1 = static_cast<int>(std::min(static_cast<double>(frame_w - 1), std::floor(max_x))) + 1;
-    const int by0 = static_cast<int>(std::max(0.0, std::ceil(min_y)));
-    const int by1 = static_cast<int>(std::min(static_cast<double>(frame_h - 1), std::floor(max_y))) + 1;
-    if (bx1 <= bx0 || by1 <= by0) {
-        return true;
+    int bx0 = 0, bx1 = 0, by0 = 0, by1 = 0;
+    switch (crop_footprint(fwd, crop_w, crop_h, frame_w, frame_h, bx0, bx1, by0, by1)) {
+    case Footprint::Invalid:
+        return false;
+    case Footprint::Empty:
+        return true; // nothing to paste
+    case Footprint::Visible:
+        break;
     }
     if (!map_in_range(inv, frame_w + 1, frame_h + 1)) {
         return false;
     }
 
     const Image3 cimg{crop, crop_w, crop_h, crop_stride};
+    const CropMask alpha{mask, mask_stride, crop_w, crop_h};
     const int64_t fdu = to_fixed(inv.a);
     const int64_t fdv = to_fixed(inv.c);
     const bool can_fast = crop_w >= 2 && crop_h >= 2;
-
-    // Bilinear mask sample (0..255) with zero outside the crop.
-    auto mask_border = [&](int64_t u, int64_t v) -> uint32_t {
-        const int64_t iu = u >> kFracBits;
-        const int64_t iv = v >> kFracBits;
-        const uint32_t fu = static_cast<uint32_t>(u >> (kFracBits - 8)) & 0xFFU;
-        const uint32_t fv = static_cast<uint32_t>(v >> (kFracBits - 8)) & 0xFFU;
-        auto tap = [&](int64_t x, int64_t y) -> uint32_t {
-            if (x < 0 || y < 0 || x >= crop_w || y >= crop_h) {
-                return 0U;
-            }
-            return mask != nullptr ? mask[static_cast<ptrdiff_t>(y) * mask_stride + x] : 255U;
-        };
-        const uint32_t sum = tap(iu, iv) * (256U - fu) * (256U - fv) + tap(iu + 1, iv) * fu * (256U - fv) +
-                             tap(iu, iv + 1) * (256U - fu) * fv + tap(iu + 1, iv + 1) * fu * fv;
-        return (sum + 32768U) >> 16;
-    };
-    auto mask_inside = [&](int64_t u, int64_t v) -> uint32_t {
-        if (mask == nullptr) {
-            return 255U;
-        }
-        const int iu = static_cast<int>(u >> kFracBits);
-        const int iv = static_cast<int>(v >> kFracBits);
-        const uint32_t fu = static_cast<uint32_t>(u >> (kFracBits - 8)) & 0xFFU;
-        const uint32_t fv = static_cast<uint32_t>(v >> (kFracBits - 8)) & 0xFFU;
-        const uint8_t* p = mask + static_cast<ptrdiff_t>(iv) * mask_stride + iu;
-        const uint8_t* q = p + mask_stride;
-        const uint32_t sum = p[0] * (256U - fu) * (256U - fv) + p[1] * fu * (256U - fv) +
-                             q[0] * (256U - fu) * fv + q[1] * fu * fv;
-        return (sum + 32768U) >> 16;
-    };
-    // px: 8.8 colour, m: mask 0..255.
-    auto blend = [gain](uint8_t* d, const uint32_t px[3], uint32_t m) {
-        const uint32_t alpha = (m * gain * 257U + 32768U) >> 16; // 0..256
-        for (int c = 0; c < 3; ++c) {
-            const uint32_t s8 = (px[c] + 128U) >> 8;
-            d[c] = static_cast<uint8_t>((s8 * alpha + d[c] * (256U - alpha) + 128U) >> 8);
-        }
-    };
 
     parallel_for(by0, by1, threads, kRowGrain, [&](int y_lo, int y_hi) {
         uint32_t px[3];
@@ -598,12 +638,12 @@ bool composite_face(uint8_t* frame, int frame_w, int frame_h, int frame_stride,
                 for (int x = xa; x < xb; ++x) {
                     const int64_t u = fu0 + fdu * x;
                     const int64_t v = fv0 + fdv * x;
-                    const uint32_t m = mask_border(u, v);
+                    const uint32_t m = mask_border(alpha, u, v);
                     if (m == 0U) {
                         continue;
                     }
                     sample_border(cimg, u, v, BorderMode::Replicate, kBlack, px);
-                    blend(row + static_cast<ptrdiff_t>(x) * 3, px, m);
+                    blend_pixel(row + static_cast<ptrdiff_t>(x) * 3, px, m, gain);
                 }
             };
             edge(x0, i0);
@@ -611,10 +651,10 @@ bool composite_face(uint8_t* frame, int frame_w, int frame_h, int frame_stride,
             int64_t v = fv0 + fdv * i0;
             uint8_t* d = row + static_cast<ptrdiff_t>(i0) * 3;
             for (int x = i0; x < i1; ++x) {
-                const uint32_t m = mask_inside(u, v);
+                const uint32_t m = mask_inside(alpha, u, v);
                 if (m != 0U) {
                     sample_inside(cimg, u, v, px);
-                    blend(d, px, m);
+                    blend_pixel(d, px, m, gain);
                 }
                 u += fdu;
                 v += fdv;
@@ -638,7 +678,7 @@ bool blend_frames(uint8_t* dst, int dst_stride, const uint8_t* a, int a_stride,
     const uint32_t wb = static_cast<uint32_t>(std::lround(static_cast<double>(std::clamp(t, 0.0f, 1.0f)) * 256.0));
     const uint32_t wa = 256U - wb;
     const size_t n = static_cast<size_t>(w) * static_cast<size_t>(channels);
-    parallel_for(0, h, threads, 32, [&](int y_lo, int y_hi) {
+    parallel_for(0, h, threads, kBlendRowGrain, [&](int y_lo, int y_hi) {
         for (int y = y_lo; y < y_hi; ++y) {
             uint8_t* d = dst + static_cast<ptrdiff_t>(y) * dst_stride;
             const uint8_t* pa = a + static_cast<ptrdiff_t>(y) * a_stride;
@@ -661,7 +701,7 @@ bool blend_frames(uint8_t* dst, int dst_stride, const uint8_t* a, int a_stride,
 
 std::vector<uint8_t> make_ellipse_mask(int w, int h, float rx, float ry, float cx, float cy, float feather,
                                        bool seamless) {
-    if (w <= 0 || h <= 0 || w > kMaxDim || h > kMaxDim) {
+    if (w <= 0 || h <= 0 || w > kMaxImageSide || h > kMaxImageSide) {
         return {};
     }
     auto pick = [](float v, float fallback, float lo, float hi) {

@@ -37,13 +37,13 @@ struct OriginHeader {
 };
 
 // Pure RFC 9110/9112 HTTP parsing and Host/Origin/Sec-Fetch-Site validation helpers.
-bool parse_http_request_line(std::string_view raw, HttpRequestLine& out);
-bool validate_http_header_block(std::string_view header_block);
+[[nodiscard]] bool parse_http_request_line(std::string_view raw, HttpRequestLine& out);
+[[nodiscard]] bool validate_http_header_block(std::string_view header_block);
 std::optional<std::string_view> find_query_param(std::string_view query, std::string_view key);
-bool is_loopback_origin(std::string_view origin);
+[[nodiscard]] bool is_loopback_origin(std::string_view origin);
 void append_loopback_cors_header(std::string& hdr, std::string_view origin);
 HostHeader extract_host_header(std::string_view header_block);
-bool is_allowed_host(std::string_view host_header, std::string_view bind_host, int bind_port);
+[[nodiscard]] bool is_allowed_host(std::string_view host_header, std::string_view bind_host, int bind_port);
 OriginHeader extract_origin_header(std::string_view header_block);
 std::string_view extract_sec_fetch_site(std::string_view header_block);
 bool is_allowed_origin_for_request(const OriginHeader& origin, std::string_view sec_fetch_site,

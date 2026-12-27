@@ -99,7 +99,7 @@ EyeMasks make_eye_masks(int crop_size, const EyePoints& eyes, const EyeMaskParam
 
 // out = max(left * weight_left, right * weight_right), resized to size * size.
 // Weights are clamped to 0..1 (NaN = 0). False (out untouched) for invalid masks.
-bool combine_eye_masks(const EyeMasks& masks, float weight_left, float weight_right, std::vector<uint8_t>& out);
+[[nodiscard]] bool combine_eye_masks(const EyeMasks& masks, float weight_left, float weight_right, std::vector<uint8_t>& out);
 
 // Convenience: the combined mask in one call (empty vector on invalid size).
 std::vector<uint8_t> make_eye_mask(int crop_size, const EyePoints& eyes,
@@ -118,7 +118,7 @@ struct EyeColorMatchConfig {
 
     // How the ring means are brought together, per channel:
     //   Offset: pixel + (original_mean - stylized_mean). Simple, but when the
-    //           network paints much paler skin than the camera sees (anime on a
+    //           network paints much paler skin than the camera sees (a pale style on a
     //           dim face: 100 levels) the subtraction crushes iris and lashes
     //           into one black blob.
     //   Gain:   pixel * g + o with g = original_mean / stylized_mean limited to
@@ -180,7 +180,7 @@ public:
     // Raw (unsmoothed) ring means. An eye whose ring has too few pixels gets
     // valid = false. False (out untouched) for null pointers, invalid masks or
     // strides shorter than masks.size * 3.
-    static bool measure(const uint8_t* stylized, int stylized_stride, const uint8_t* original,
+    [[nodiscard]] static bool measure(const uint8_t* stylized, int stylized_stride, const uint8_t* original,
                         int original_stride, const EyeMasks& masks, const EyeColorMatchConfig& cfg,
                         EyeStats& out);
 
@@ -196,7 +196,7 @@ public:
     // measurement keeps its previous state, or borrows the other eye's
     // correction when it never had one. Returns false, changing nothing, for
     // invalid arguments.
-    bool apply(uint8_t* stylized, int stylized_stride, const uint8_t* original, int original_stride,
+    [[nodiscard]] bool apply(uint8_t* stylized, int stylized_stride, const uint8_t* original, int original_stride,
                const EyeMasks& masks, int64_t now_ms);
 
     // Smoothed ring means used by the most recent apply().

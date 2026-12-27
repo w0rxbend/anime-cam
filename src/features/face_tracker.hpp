@@ -116,9 +116,28 @@ private:
     // Returns elapsed seconds since the previous call (0 on the first call or
     // when the clock went backwards); resets on resolution change / long gaps.
     double begin_frame(int frame_w, int frame_h, int64_t now_ms);
+    // reset(), but with the frame clock already running at now_ms.
+    void restart_at(int64_t now_ms);
+    // Put the filters and the emitted pose on `pose` (zero speed, no dead-zone).
+    void snap_to(const CropPose& pose);
+    struct Candidates; // face_tracker.cpp
+    Candidates select_candidates(std::span<const FaceObservation> faces) const;
     void adopt(const FaceObservation& obs, const CropPose& pose, int64_t now_ms);
     void follow(const FaceObservation& obs, const CropPose& pose, int64_t now_ms);
+    // A clearly bigger face showed up next to the tracked one: time how long it
+    // stays, and adopt it after switch_after_ms. True when the track switched.
+    bool challenge(const FaceObservation& challenger, const CropPose& pose, int64_t now_ms);
     void remember_box(const FaceObservation& obs);
+    // Detector box in frame pixels (top-left corner and size).
+    struct Box {
+        double x = 0.0;
+        double y = 0.0;
+        double w = 0.0;
+        double h = 0.0;
+    };
+    static Box box_of(const FaceObservation& obs);
+    // Intersection over union (0 when both boxes are empty).
+    static double iou(const Box& a, const Box& b);
     void step_fade(double dt_sec, int64_t now_ms);
     TrackedFace make_result() const;
 
@@ -138,11 +157,11 @@ private:
     uint64_t track_id_ = 0;
     double fade_ = 0.0;
 
-    double box_x_ = 0.0, box_y_ = 0.0, box_w_ = 0.0, box_h_ = 0.0;
+    Box box_{}; // last matched detector box of the tracked face
 
     bool has_challenger_ = false;
     int64_t challenger_since_ms_ = 0;
-    double chal_x_ = 0.0, chal_y_ = 0.0, chal_w_ = 0.0, chal_h_ = 0.0;
+    Box challenger_box_{}; // where the challenger was on the previous pass
 
     OneEuroFilter fx_, fy_, fscale_, frot_;
     CropPose out_{}; // emitted (dead-zoned) pose

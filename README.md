@@ -6,12 +6,16 @@ webcam, finds your face, redraws the face and the rest of the picture with a sma
 v4l2loopback virtual camera.
 
 No Python, no ONNX Runtime, no model downloads at run time: the networks are compiled into the
-binary (the one optional style with non-commercial weights, `ghibli`, is fetched separately). It is
-a sibling of [obs-smartcam](https://github.com/w0rxbend/obs-smartcam) and uses the same stack
-(CMake + Ninja, static ncnn with Vulkan, TurboJPEG, V4L2, a hand-written HTTP/MJPEG server).
+binary. It is a sibling of [obs-smartcam](https://github.com/w0rxbend/obs-smartcam) and uses the
+same stack (CMake + Ninja, static ncnn with Vulkan, TurboJPEG, V4L2, a hand-written HTTP/MJPEG
+server).
 
-- Eight built-in styles; the default is `artstyle`. `s` on the camera page cycles through them.
+- Six built-in styles; the default is `artstyle`. Each has its own OBS address
+  (`/camera/artstyle`, `/camera/3d`, ...) and [every setting is a URL parameter](#obs-browser-source-configure-everything-from-the-url).
+  `s` on the camera page cycles through them.
 - Whole face plus redrawn background, or only the eyes (`--region eyes`, key `e`).
+- Optional [virtual background and face smoothing](#virtual-background-and-face-smoothing) before
+  the style: `--backdrop sakura --beauty 0.5` (keys `b` and `g`).
 - About 30 FPS at 1280x720 on an AMD RX 580, about 50 FPS in eyes-only mode
   ([measurements](#performance)).
 
@@ -37,10 +41,6 @@ with the same names is built too):
 
 | Asset | Use |
 |---|---|
-| `anime-cam-linux-amd64.AppImage` | one file for any distro: `chmod +x` and run it |
-| `anime-cam-linux-amd64.tar.gz` | the executable as `anime-cam`, plus `README.txt`, `LICENSE` and `THIRD-PARTY-NOTICES.txt` |
-| `anime-cam_<version>_amd64.deb` | Debian / Ubuntu package; installs `/usr/bin/anime-cam`, depends only on `libc6 (>= 2.35)` |
-| `anime-cam-linux-amd64` | the bare executable; `chmod +x` and run it from anywhere |
 | `SHA256SUMS.txt` | checksums of all of the above |
 
 All four hold the same executable. Check a download with
@@ -148,10 +148,11 @@ stays open, with its LED on, for as long as anime-cam runs.
 
 ### Into OBS (native or Flatpak)
 
-Sources -> `+` -> Browser, URL `http://127.0.0.1:8788/camera`, width and height set to the capture
-size (1280x720 by default). Flatpak OBS has network access, so it reaches `127.0.0.1` on the host
-the same way; no Flatpak override is needed. Page parameters and keys are listed under
-[OBS setup](#obs-setup).
+Sources -> `+` -> Browser, URL `http://127.0.0.1:8788/camera/artstyle` (one address per style),
+width and height set to the capture size (1280x720 by default). Flatpak OBS has network access, so
+it reaches `127.0.0.1` on the host the same way; no Flatpak override is needed. URL parameters and
+keys are listed under
+[OBS Browser Source: configure everything from the URL](#obs-browser-source-configure-everything-from-the-url).
 
 ### Virtual camera for other applications (v4l2loopback)
 
@@ -210,7 +211,6 @@ showing the source: frames are stylized only when someone is watching.
 | Low FPS although `stylize_ms` is small | The camera is the limit. In dim light many webcams lengthen exposure and drop to 10-15 FPS: compare `capture_fps` with `fps` in `?debug=1` or `/api/state`, add light, or turn off the camera's automatic exposure priority (`v4l2-ctl -d /dev/video0 -L` lists the controls; the name varies by camera) |
 | Low FPS and `stylize_ms` above 33 | The GPU is the limit, often because OBS or a game shares it. Use `--region eyes`, `--bg-width 480`, `--bg-every 2` or `--background original` |
 | `bind(127.0.0.1:8788) failed: Address already in use` | Another anime-cam or another program has the port. Use `--port <n>` and the same port in the OBS URL |
-| `--style ghibli` exits with "needs an external model" | That style is not bundled; see [Optional style: ghibli](#optional-style-ghibli-not-bundled) |
 
 ### What was tested
 
@@ -249,6 +249,9 @@ flowchart LR
 - **Threads**: capture and control on the main thread, one vision thread, one JPEG / loopback sink
   thread, a helper thread for the background model and one for loading a style while the previous
   one keeps running.
+- **Before the style** (optional): a person-matting network cuts you out and puts you in front of
+  a chosen backdrop, and the skin of the tracked face is smoothed. Everything above then works on
+  that picture. See [Virtual background and face smoothing](#virtual-background-and-face-smoothing).
 - **Idle**: while nobody is watching (no HTTP viewer and no `--loopback`) nothing is stylized.
 
 ## Build from source
@@ -282,21 +285,17 @@ Run it:
 ```bash
 ./build/anime-cam --list-devices        # which cameras exist
 ./build/anime-cam                       # asks which camera to use
-./build/anime-cam -d 0 --style anime    # or pick one directly
-./build/anime-cam -d 0 --style anime --region eyes   # only the eyes are redrawn
+./build/anime-cam -d 0 --style 3d       # or pick one directly
+./build/anime-cam -d 0 --style 3d --region eyes      # only the eyes are redrawn
 ./build/anime-cam --image me.jpg --out me-anime.jpg --style 3d   # one photo, no camera
 ```
 
 ## OBS setup
 
 **Browser Source (recommended).** Sources -> `+` -> Browser, URL
-`http://127.0.0.1:8788/camera`, width / height set to the capture size (1280x720 by default).
-
-| URL parameter | Effect |
-|---|---|
-| `?mirror=1` | flip horizontally in the page |
-| `?fit=contain` | letterbox instead of fill / crop |
-| `?debug=1` | HUD with fps, stylize ms, face, style, region and backend |
+`http://127.0.0.1:8788/camera/artstyle`, width / height set to the capture size (1280x720 by
+default). The style and every other setting come from the URL: see
+[the next section](#obs-browser-source-configure-everything-from-the-url).
 
 Keys on the page (in OBS: right-click the source -> Interact):
 
@@ -307,6 +306,8 @@ Keys on the page (in OBS: right-click the source -> Interact):
 | `o` | stylize on / off |
 | `m` | mirror |
 | `[` `]` | strength -0.1 / +0.1 |
+| `b` | next virtual background (off, blur, the animated presets) |
+| `g` | face smoothing: off / 0.3 / 0.6 / 1.0 |
 
 A Media Source pointed at `http://127.0.0.1:8788/video` (raw MJPEG) also works.
 
@@ -316,23 +317,101 @@ A Media Source pointed at `http://127.0.0.1:8788/video` (raw MJPEG) also works.
 anime-cam owns the webcam. Do not also add the physical camera to OBS as a Video Capture Device
 (see [Camera access](#camera-access)).
 
+## OBS Browser Source: configure everything from the URL
+
+Each style has its own page. Paste one of these into the URL field of a Browser Source and the
+source switches anime-cam to that style when it loads:
+
+| Style | Browser Source URL |
+|---|---|
+| `3d` | `http://127.0.0.1:8788/camera/3d` |
+| `handdrawn` | `http://127.0.0.1:8788/camera/handdrawn` |
+| `sketch` | `http://127.0.0.1:8788/camera/sketch` |
+| `artstyle` | `http://127.0.0.1:8788/camera/artstyle` |
+| `illustration` | `http://127.0.0.1:8788/camera/illustration` |
+| `paint` | `http://127.0.0.1:8788/camera/paint` |
+| whatever is active | `http://127.0.0.1:8788/camera` (changes nothing unless parameters are given) |
+
+The names are exact: lower case, no trailing slash; anything else under `/camera/` is a `404`.
+`http://127.0.0.1:8788/help` shows the same list with the host and port of the running instance,
+ready to copy, and `GET /api/status` has it as `camera_urls`.
+
+Every runtime setting is a query parameter of these pages, `?name=value&name=value`. The first
+nine are the parameters of [`POST /api/control`](#http-api), with the same names and values:
+
+| Parameter | Values | Effect |
+|---|---|---|
+| `style` | `3d`, `handdrawn`, `sketch`, `artstyle`, `illustration`, `paint` | Style to draw. `/camera/<style>` is the short form; if both are given the path wins |
+| `region` | `face`, `eyes` | Redraw the whole head, or only the eyes |
+| `strength` | `0`..`1` | How much of the style is blended over the camera picture (values outside are clamped) |
+| `stylize` | `1`, `0` | Style on, or off (camera picture with backdrop and smoothing only) |
+| `background` | `stylized`, `original` | Whether the style also redraws what is behind you |
+| `backdrop` | `none` (or `off`), `blur`, `blur:<0.1..4>`, `aurora`, `sunset`, `sakura`, `starfield`, `speedlines`, `bokeh`, `sky`, `green`, `blue`, `black`, `white`, `gray`, a hex colour **without the `#`** (`ff8800` or `f80`), `image` | What replaces your room. `image` re-selects the picture given with `--backdrop <file>` on the command line; a file can never be named in a URL |
+| `beauty` | `0`..`1` | Face smoothing, `0` is off |
+| `beauty_detail` | `0`..`1` | Share of the finest skin texture that is kept; lower is smoother |
+| `mirror` | `1`, `0` | Flip the picture in the pipeline: every viewer, `/video` and the virtual camera see it. Same switch as `--mirror` and the `m` key |
+| `fit` | `cover` (default), `contain` | This source only: fill and crop, or letterbox |
+| `flip` | `1`, `0` | This source only: flip the picture in the page with CSS. With `mirror=1` as well the two cancel out |
+| `debug` | `1`, `0` | This source only: overlay with fps, timings, the live settings and every URL value that was ignored |
+
+Booleans are `1` and `0` only. A `#` starts the fragment of a URL, so a colour is written as bare
+hex digits, `backdrop=ff8800`; the percent-encoded `backdrop=%23ff8800` works as well. A parameter
+that is left out is not touched.
+
+Examples:
+
+```text
+# art style on the sakura backdrop, light smoothing, slightly blended
+http://127.0.0.1:8788/camera/artstyle?backdrop=sakura&beauty=0.5&region=face&strength=0.8&fit=cover
+
+# only the eyes are redrawn, flat orange behind you
+http://127.0.0.1:8788/camera/3d?region=eyes&backdrop=ff8800
+
+# no style at all: blurred room and strong, porcelain-like smoothing
+http://127.0.0.1:8788/camera?stylize=0&backdrop=blur:2&beauty=0.6&beauty_detail=0.2
+
+# mirrored sketch, letterboxed, with the overlay to check that every value was accepted
+http://127.0.0.1:8788/camera/sketch?mirror=1&fit=contain&debug=1
+```
+
+How the settings are applied:
+
+- **One pipeline, last one wins.** There is one camera and one set of models on the GPU, so
+  `style`, `backdrop` and the other pipeline settings are shared by every viewer, `/video` and the
+  virtual camera. With two sources that ask for different things, both show what the one that
+  loaded last asked for. Only `fit`, `flip` and `debug` belong to a single source.
+- **When.** The page sends its settings once when it loads and once more when it finds that
+  anime-cam was restarted, so a source configures a fresh instance by itself. Nothing is re-sent
+  on a timer and two sources never fight. To make a scene switch re-apply the settings of its
+  source, tick "Refresh browser when scene becomes active" in the source's properties.
+- **Afterwards.** Keys and `POST /api/control` change the live setting as before; the URL is not
+  applied again until the page reloads or anime-cam restarts.
+- **Bad values never break the picture.** A value that is not accepted (`strength=abc`,
+  `backdrop=nosuch`, a misspelt parameter) is ignored, the rest of the URL still applies, and the
+  `debug=1` overlay names it. An unknown style in the path (`/camera/nosuch`) is a `404`.
+- **A style that is still loading.** The switch takes a moment on the GPU. The request is not
+  repeated; the overlay reads `style <name> (loading)` until the new style is drawn.
+- **`mirror`.** `?mirror=1` used to flip the picture in the page only. It now sets the pipeline
+  mirror, like the same parameter of `/api/control`; the picture of an existing
+  `/camera?mirror=1` source looks the same (except together with `--mirror`, where the two flips
+  used to cancel out). The page-only flip is `flip=1`.
+
+The page itself only ever issues the same `POST /api/control` requests shown under
+[HTTP API](#http-api); opening a URL with `GET` alone changes nothing on the server.
+
 ## Styles
 
 | `--style` | Look | Model | Background model | Weights licence |
 |---|---|---|---|---|
-| `anime` | Japanese anime, large eyes, flat shading | DCT-Net | yes | Apache-2.0 |
 | `3d` | smooth 3D animation-film character | DCT-Net | yes | Apache-2.0 |
 | `handdrawn` | hand-drawn cartoon with soft outlines | DCT-Net | yes | Apache-2.0 |
 | `sketch` | monochrome pencil sketch | DCT-Net | yes | Apache-2.0 |
 | `artstyle` (default) | bold painted art-poster look | DCT-Net | yes | Apache-2.0 |
-| `design` | clean vector-like character design | DCT-Net | yes | Apache-2.0 |
 | `illustration` | detailed storybook illustration | DCT-Net | yes | Apache-2.0 |
 | `paint` | painterly portrait, face only | AnimeGANv2 `face_paint_512_v2` | no, camera image is kept | MIT |
-| `ghibli` (optional, not bundled) | Ghibli-style cel look over the whole frame | AnimeGANv3 large `Ghibli_c1` | it is the whole picture; no face model | non-commercial only |
 
-`anime`, `handdrawn` and `design` have a dedicated background network; for the other four DCT-Net
-styles the official background model is the same file as the head model, so that one is used for
-both. `./build/anime-cam --list-styles` prints this list from the binary.
+`handdrawn` has a dedicated background network; for the other four DCT-Net styles the official
+background model is the same file as the head model, so that one is used for both. `./build/anime-cam --list-styles` prints this list from the binary.
 
 ### Eyes only: `--region eyes`
 
@@ -341,45 +420,90 @@ aligned face crop, but only two feathered patches around the eyes are pasted int
 untouched camera picture. Each patch is colour-matched to the skin around that eye, follows the
 detected eye positions, and fades out when the head turns so far that the eye is hidden. The
 background model does not run at all, so `--background` is ignored in this mode and a frame costs
-about 19 ms instead of 32 ms. It works with every face style (`paint` included). `ghibli` redraws
-the whole frame and ignores the region.
+about 19 ms instead of 32 ms. It works with every style (`paint` included).
 
 Limits: at a strong head turn the far eye is small and partly hidden, so its patch is weak or
 fades out entirely. How well the patch sits in the photo depends on the style: on the test photo
-`3d` and `paint` blended most naturally, `anime` gives large pale eyes that are slightly softer
-than the surrounding photo and softens the inner ends of the eyebrows, and `artstyle` draws heavy
-dark eyes with a shadow under them. Glasses were not tested.
+`3d` and `paint` blended most naturally, and `artstyle` draws heavy dark eyes with a shadow under
+them. Glasses were not tested.
 
-### Optional style: `ghibli` (not bundled)
+## Virtual background and face smoothing
 
-`--style ghibli` uses AnimeGANv3 large Ghibli_c1 by Asher Chan. Its licence allows non-commercial
-use only (https://github.com/TachibanaYoshino/AnimeGANv3#scroll-license), so the weights are neither
-in this repository nor in the binary. Fetch and convert them once, from a clone of this repository
-(the script is not part of the release downloads):
+Two optional steps run on the camera picture **before** any style: the room behind you is replaced
+by a backdrop, and the skin of your face is smoothed. Because they come first, the style redraws
+the new background as well.
 
 ```bash
-python3 -m venv /tmp/agv3-venv && /tmp/agv3-venv/bin/pip install numpy onnx onnxsim
-PY=/tmp/agv3-venv/bin/python tools/convert/fetch_ghibli.sh
+anime-cam --style 3d --backdrop sakura --beauty 0.5        # cherry-blossom scene, redrawn
+anime-cam --style artstyle --backdrop blur                 # your room, blurred, then stylized
+anime-cam --region eyes --beauty 0.6                       # anime eyes on a smoothed real face
+anime-cam --no-stylize --backdrop '#204060' --beauty 0.6   # plain virtual background, no style
+anime-cam --no-stylize --backdrop ~/Pictures/room.jpg      # a JPEG, scaled to cover the frame
+anime-cam --image me.jpg --out out.jpg --style artstyle --backdrop sky --backdrop-time 12
+anime-cam --list-backdrops
 ```
 
-The script shows the licence, asks for confirmation (or takes `--accept-licence`), verifies the
-download's sha256 and installs `agv3_ghibli_c1.ncnn.{param,bin}` into
-`~/.local/share/anime-cam/models` (or the directory given as argument), next to a
-`agv3_ghibli_c1.LICENCE.txt` with the terms. It needs `curl` and network access to github.com; the
-release binary alone is enough to use the result. anime-cam looks for models
-that are not built in, in this order: `--models-dir`, `$ANIME_CAM_MODELS`,
-`${XDG_DATA_HOME:-~/.local/share}/anime-cam/models`, `<dir>/anime-cam/models` for each entry of
-`${XDG_DATA_DIRS:-/usr/local/share:/usr/share}`, and `<binary dir>/../share/anime-cam/models`.
-`--list-styles` says whether the style is installed; until it is, `--style ghibli` exits with an
-error that names the script, and the style is not offered by `/api/status` or the `s` key.
+Order of operations:
 
-The style has no face model: the whole frame is scaled down, redrawn by one network and scaled
-back, so there is no face detection and `--region`, `--background`, `--max-faces` and the face
-tracking options do nothing. The frame is processed at width 512 unless `--bg-width` is given (both
-sides are rounded to multiples of 8, which the network requires); 640 is sharper and slower, and
-above about 640 the look degrades. At this size the face is heavily simplified: eyes become small
-shapes and a beard a flat inked area. Do not redistribute the converted files or use this style
-commercially without the author's permission.
+```
+camera -> mirror -> person matte (GPU) -> person over the backdrop -> skin smoothing -> style
+          face detector (CPU), at the same time as the matte
+```
+
+- **Styles**: the head crop, the background model and the `--strength` blend all work on the
+  pre-processed picture. With `--background original` the backdrop is shown as drawn.
+- **`--region eyes`**: the pre-processed picture is the base the eye patches are pasted into.
+- **`--no-stylize`** (or `o`): what is left is a plain virtual background with smoothing.
+
+`--backdrop <what>` (key `b` cycles the named ones, `POST /api/control?backdrop=<what>`):
+
+| Value | Backdrop |
+|---|---|
+| `off` | keep the real background (default) |
+| `blur`, `blur:<0.1..4>` | the real room, blurred; the person is kept out of the blur so no halo forms |
+| `aurora`, `sunset`, `sakura`, `starfield`, `speedlines`, `bokeh`, `sky` | animated scenes made of large soft shapes and few colours, so that a style pass does not make them flicker; they loop every 120 s |
+| `#rrggbb`, `#rgb`, `green`, `blue`, `black`, `white`, `gray` | one colour (`backdrop=rrggbb`, without the `#`, in a URL) |
+| `<file.jpg>` | a JPEG picture, centre-cropped to cover the frame. Command line only: the HTTP API never takes a file name, it can only switch back to this picture with `backdrop=image` |
+
+`--backdrop` is not `--background`: `--backdrop` chooses what is behind you, `--background
+stylized|original` says whether the style also redraws whatever is behind you.
+
+`--beauty <0..1>` (key `g`: off, 0.3, 0.6, 1.0) evens out skin on the tracked faces. It is limited
+to skin-coloured areas inside the face oval and leaves eyes, brows, lips, hair and beard texture
+alone. `--beauty-detail <0..1>` is the share of the finest skin texture that is kept (default
+0.35; 0 looks like porcelain).
+
+The person matte comes from `matting_large` (Longpipe, MIT weights) on the GPU and from the
+cheaper `pphumanseg` (PP-HumanSeg, Apache-2.0) with `--cpu`; `--matting-model` forces one. Both are
+embedded. If the matte cannot be computed, the frame shows the backdrop alone (telemetry
+`backdrop_only`) rather than your room.
+
+Cost at 1280x720 on the RX 580, measured through the live pipeline with one MJPEG viewer while
+the machine was busy (load average 11-15) and another Vulkan camera application shared the GPU, so
+read the differences rather than the absolute numbers:
+
+| Configuration | Output FPS | Matte | Backdrop + smoothing | Total per frame |
+|---|---|---|---|---|
+| `artstyle` | 22 | 0 | 0 | 45 ms |
+| `artstyle --backdrop sakura --beauty 0.5` | 19 | 8.8 | 6.5 | 52 ms |
+| `--no-stylize --backdrop blur --beauty 0.6` | 67 | 8.9 | 5.3 | 14.5 ms |
+
+The matte runs while the face detector works, so a style pays about 7 ms for both steps
+together.
+
+Limits:
+
+- **Mask edges.** The matte is computed at 640x400 for one frame at a time. Loose strands of hair
+  come out as a soft blob that still carries the colour of the real room, thin objects in your hand
+  may be cut off, and fast motion can leave a thin fringe. A dark room behind a bright backdrop
+  shows it most.
+- **Nobody in the picture.** Either network can take a poster, a flag or a face on a screen for a
+  person. Nothing checks that somebody is there.
+- **Smoothing is nearly invisible under the styles at full strength.** It shows with `--region eyes`, `--no-stylize`, `--background
+  original` at reduced `--strength`, and mildly with `artstyle` and `3d`.
+- **Blur keeps your room recognisable** at low strengths; use a preset or a colour for privacy.
+- **Not tried on a live camera**: only on still frames fed through the live pipeline, so behaviour
+  on real motion, in a real room and with a real beard is not verified.
 
 ## Performance
 
@@ -390,23 +514,17 @@ paths run in parallel, so the total is less than the sum.
 
 | Configuration | Output FPS | Detect | Background | Head | Composite | Total |
 |---|---|---|---|---|---|---|
-| `anime`, defaults | 29.9 | 8.3 | 24.2 | 21.5 | 2.2 | 32.1 |
 | `3d`, defaults | 30.0 | 8.0 | 24.2 | 21.6 | 2.2 | 31.7 |
-| `anime`, 60 FPS source (uncapped) | 30.8 | 9.3 | 24.7 | 20.6 | 2.5 | 32.4 |
-| `anime --bg-every 2` | 38.6 | 8.5 | 12.6 | 15.0 | 2.4 | 25.8 |
-| `anime --bg-width 480` | 43.7 | 9.1 | 14.5 | 11.3 | 2.4 | 22.8 |
 | `handdrawn --background original --max-faces 2` | 49.3 | 8.4 | 0 | 9.2 | 2.6 | 20.2 |
 | `paint` | 16.4 | 7.8 | 0 | 50.0 | 3.2 | 60.9 |
 | `artstyle` (default), 120 FPS source | 30.8 | 9.1 | 25.4 | 22.7 | 0.7 | 32.5 |
 | `artstyle --region eyes`, 120 FPS source | 53.3 | 8.6 | 0 | 9.2 | 0.9 | 18.7 |
-| `ghibli` (width 512), 120 FPS source | 43.3 | 0 | 23.1 | 0 | 0 | 23.1 |
-| `ghibli --bg-width 640`, 120 FPS source | 28.4 | 0 | 35.2 | 0 | 0 | 35.2 |
 
-The last four rows were measured later than the rest, over 400 frames on an otherwise idle machine.
+The last two rows were measured later than the rest, over 400 frames on an otherwise idle machine.
 
 The GPU is shared with whatever else draws on it. A later run on the same card, while another
-Vulkan camera application was running, gave 24.0 FPS for `artstyle` (41.4 ms per frame), 46.9 FPS
-for `artstyle --region eyes` (21.8 ms) and 35.9 FPS for `ghibli` (28.3 ms). Expect numbers between
+Vulkan camera application was running, gave 24.0 FPS for `artstyle` (41.4 ms per frame) and 46.9 FPS
+for `artstyle --region eyes` (21.8 ms). Expect numbers between
 the two sets when OBS encodes on the same GPU.
 
 On the CPU (`--cpu`, Ryzen 7 5700X, 4 threads, same 1280x720 source, machine under heavy other
@@ -421,17 +539,14 @@ reproduces the measurement on your hardware.
 ## Limitations
 
 - **You will not look like yourself.** Every style redraws the face; identity, age and fine
-  expression are largely lost, most of all with `anime`. `--strength` blends some of the original
+  expression are largely lost. `--strength` blends some of the original
   back in, and `--region eyes` keeps your own face apart from the eyes.
 - **Beards and hard light.** The models were trained mostly on clean-shaven, evenly lit faces.
-  `anime` and `handdrawn` in particular tend to erase or smear a beard and to turn hard side light
-  into patches; `artstyle`, the default, copes better. Hands or objects over
+  `handdrawn` in particular tends to erase or smear a beard and to turn hard side light into
+  patches; `artstyle`, the default, copes better. Hands or objects over
   the face and strong head turns can also break the stylized face or make it flicker.
-- **`ghibli` simplifies faces.** It redraws the whole frame at 512 px wide with no face model, so
-  eyes become small shapes and a beard a flat inked area. It is a scene style more than a portrait
-  style, and its weights are non-commercial.
 - **Eyes-only is weak on the far eye.** At strong yaw the far eye's patch fades or disappears, and
-  with `anime` and `artstyle` the redrawn eyes are visibly a different medium than the photo.
+  with `artstyle` the redrawn eyes are visibly a different medium than the photo.
 - **Only the main face by default.** Other faces get just the background model, which flattens
   their features. `--max-faces 2..4` stylizes more at roughly 10-20 ms per extra face.
 - **Face-only looks like a mask.** With `--background original` (and always with `paint`) the
@@ -469,14 +584,25 @@ This is what `anime-cam --help` prints; `--help` is the authority if they ever d
 | Option | Default | Description |
 |---|---|---|
 | `--list-styles` | | List available styles and exit |
-| `--style <name>` | `artstyle` | `artstyle`, `anime`, `3d`, `handdrawn`, `sketch`, `design`, `illustration`, `paint`, or the optional `ghibli` (see above) |
-| `--region <face\|eyes>` | `face` | What the style replaces: the whole head, or only the eyes (colour-matched and pasted into the untouched camera picture; no background model runs, so `--background` is ignored). `ghibli` ignores it |
+| `--style <name>` | `artstyle` | `artstyle`, `3d`, `handdrawn`, `sketch`, `illustration` or `paint` |
+| `--region <face\|eyes>` | `face` | What the style replaces: the whole head, or only the eyes (colour-matched and pasted into the untouched camera picture; no background model runs, so `--background` is ignored) |
 | `--style-size <px>` | `0` | Face crop size fed to the stylizer, 128..1024; `0` = model default (288, `paint`: 384). Other sizes usually look worse |
 | `--strength <0..1>` | `1.0` | Blend of stylized vs. original pixels |
-| `--background <mode>` | `stylized` | `stylized` (redrawn by the style's full-frame model; styles without one keep the camera image) or `original` |
-| `--bg-width <px>` | `640` | Width the frame is scaled to for the background model, 256..1280; smaller is faster and softer. `ghibli` uses 512 unless this is given |
+| `--background <mode>` | `stylized` | `stylized` (redrawn by the style's background model; styles without one keep the camera image) or `original` |
+| `--bg-width <px>` | `640` | Width the frame is scaled to for the background model, 256..1280; smaller is faster and softer |
 | `--bg-every <n>` | `1` | Re-stylize the background every n-th frame, 1..10; higher is faster but the background lags on motion |
 | `--no-stylize` | | Start in passthrough (toggle live with `o` or `/api/control`) |
+
+### Virtual background and face smoothing
+
+| Option | Default | Description |
+|---|---|---|
+| `--list-backdrops` | | List the virtual backgrounds and exit |
+| `--backdrop <what>` | `off` | What is put behind you before the style runs: `off`, `blur` or `blur:<0.1..4>`, `#rrggbb` (also `green`, `blue`, `black`, `white`, `gray`), a preset (`aurora`, `sunset`, `sakura`, `starfield`, `speedlines`, `bokeh`, `sky`) or a JPEG file. Not the same as `--background` |
+| `--backdrop-time <s>` | `0` | `--image` only: the moment of an animated backdrop that is drawn, 0..86400 s |
+| `--beauty <0..1>` | `0` | Face smoothing strength; `0` = off |
+| `--beauty-detail <0..1>` | `0.35` | Share of the finest skin texture that is kept; lower is smoother |
+| `--matting-model <name>` | `auto` | `matting_large`, `pphumanseg`, or `auto` (`matting_large` on the GPU, `pphumanseg` with `--cpu` or when Vulkan is not usable) |
 
 ### Face tracking
 
@@ -511,7 +637,7 @@ This is what `anime-cam --help` prints; `--help` is the authority if they ever d
 
 | Option | Default | Description |
 |---|---|---|
-| `--models-dir <dir>` | | Load `.ncnn.param` / `.bin` files from `<dir>` instead of the models built into the binary. The DCT-Net blend mask `dctnet_alpha_288.gray` is also taken from `<dir>` when it is there, otherwise the built-in one is used. Styles whose files are missing from `<dir>` are left out of `/api/status`. Models that are not built in (`ghibli`) are also searched in `$ANIME_CAM_MODELS` and the XDG data directories |
+| `--models-dir <dir>` | | Load `.ncnn.param` / `.bin` files from `<dir>` instead of the models built into the binary. The DCT-Net blend mask `dctnet_alpha_288.gray` is also taken from `<dir>` when it is there, otherwise the built-in one is used. Styles whose files are missing from `<dir>` are left out of `/api/status`. |
 | `--cpu` | | Force CPU inference (no Vulkan; much slower) |
 | `--gpu <index>` | `-1` | Vulkan device index, 0..63; `-1` = ncnn default |
 | `--fp32` | | Disable fp16 storage on the GPU (about 2x slower); try it if the picture has artifacts or is black |
@@ -533,10 +659,11 @@ localhost by default and has no authentication; think before using `--host 0.0.0
 
 | Method | Route | Description |
 |---|---|---|
-| GET | `/camera` (also `/`, `/camera.html`) | Browser-source page with a transparent background; `?fit=contain`, `?mirror=1`, `?debug=1` |
+| GET | `/camera/<style>`, `/camera` (also `/`, `/camera.html`) | Browser-source page with a transparent background; one address per style and [every setting as a URL parameter](#obs-browser-source-configure-everything-from-the-url) |
+| GET | `/help` | The Browser Source URL of every style, ready to copy, and the table of URL parameters |
 | GET | `/video` (aliases `/stream`, `/camera.mjpg`) | MJPEG stream |
 | GET | `/snapshot.jpg` | Latest frame as a single JPEG. Without a viewer the request itself starts a frame and waits up to 5 s for it (503 after that) |
-| GET | `/api/status`, `/health` | Static info: name, version, backend, detector, source, size, fps, styles, regions |
+| GET | `/api/status`, `/health` | Static info: name, version, backend, detector, source, size, fps, styles, `camera_urls` (style name -> `/camera/<style>`), regions, `backdrops` (the names `backdrop=` takes besides colours; off is listed as `none`, and `off` is accepted too), `matting`, `instance` (a token that differs in every run) |
 | GET | `/api/state` | Latest telemetry as JSON |
 | GET | `/api/events` | The same telemetry as Server-Sent Events, about 4 per second |
 | POST | `/api/control` | Live control through query parameters (below) |
@@ -551,17 +678,26 @@ localhost by default and has no authentication; think before using `--host 0.0.0
 | `mirror` | `0` or `1` |
 | `background` | `stylized` or `original` |
 | `region` | `face` or `eyes` |
+| `backdrop` | `off`, `blur`, `blur:<0.1..4>`, a preset name, a colour name, a hex colour as `rrggbb` / `rgb` (or `%23rrggbb`: a literal `#` cannot travel in a query), or `image` (the picture given with `--backdrop <file>`). Anything that looks like a file name is answered with `400` |
+| `beauty` | `0`..`1` |
+| `beauty_detail` | `0`..`1` |
 
 ```bash
 curl -X POST 'http://127.0.0.1:8788/api/control?style=handdrawn&strength=0.8'
+curl -X POST 'http://127.0.0.1:8788/api/control?backdrop=sakura&beauty=0.5'
+curl -X POST 'http://127.0.0.1:8788/api/control?backdrop=204060'
 curl -s http://127.0.0.1:8788/api/state
 ```
 
-An unknown style, background or region name, and a style whose model is not installed, is ignored
-with a warning on stderr; the response is still `204`. Telemetry fields include `fps`,
+An unknown style, background, region or backdrop name, and a style whose model is not installed,
+is ignored with a warning on stderr; the response is still `204`, the other values of the request
+apply, and the telemetry counts it in `rejected` and explains the latest one in `rejected_note`
+(shown by the `?debug=1` overlay). Telemetry fields include `fps`,
 `stylize_ms`, `face`, `faces`, `style` (requested), `active_style`, `loading`, `backend`,
-`strength`, `mirror`, `background`, `region`, per-stage timings
-(`detect_ms`, `bg_ms`, `head_ms`, `composite_ms`, `encode_ms`), `capture_fps`, `idle`, `frames`
+`strength`, `mirror`, `background`, `region`, `backdrop` (`none` when off, a preset name,
+`#rrggbb`, `blur:<n>` or `image`), `backdrop_only` (no person matte: only the backdrop is shown), `beauty`,
+`beauty_detail`, per-stage timings (`detect_ms`, `seg_ms` for the person matte, `pre_ms` for
+backdrop compositing plus smoothing, `bg_ms`, `head_ms`, `composite_ms`, `encode_ms`), `capture_fps`, `idle`, `frames`
 and `dropped`. `idle` is true while nothing consumes the output (no viewer, no pending snapshot, no
 loopback), which is when frames are skipped before any inference.
 
@@ -572,8 +708,9 @@ reported on stderr.
 
 ## Models
 
-The binary embeds 12 ncnn models (about 35 MB): the SCRFD 2.5g detector, seven DCT-Net head
-models, three DCT-Net background models and `face_paint_512_v2`, plus the DCT-Net blend mask.
+The binary embeds 10 ncnn models (about 34 MB): the SCRFD 2.5g detector, five DCT-Net head
+models, one DCT-Net background model, `face_paint_512_v2` and the two person-mask networks of
+the virtual background (`matting_large`, `pphumanseg`), plus the DCT-Net blend mask.
 They live in `models/`, with checksums in `models/SHA256SUMS` and full provenance in
 [models/README.md](models/README.md).
 
@@ -603,6 +740,8 @@ their authors' terms:
 |---|---|---|
 | DCT-Net stylizers (`dctnet_*`) | [menyifang/DCT-Net](https://github.com/menyifang/DCT-Net) (Men et al., SIGGRAPH 2022), weights from DAMO Academy on ModelScope | Apache-2.0 |
 | `face_paint_512_v2` | [bryandlee/animegan2-pytorch](https://github.com/bryandlee/animegan2-pytorch) | MIT |
+| `matting_large` person matte | [sb2702/longpipe](https://github.com/sb2702/longpipe), converted with `tools/convert/convert_matting.py` | MIT |
+| `pphumanseg` person mask | [PP-HumanSeg](https://github.com/PaddlePaddle/PaddleSeg/tree/release/2.9/contrib/PP-HumanSeg) via [OpenCV Zoo](https://github.com/opencv/opencv_zoo/tree/main/models/human_segmentation_pphumanseg) | Apache-2.0 |
 | SCRFD face detector weights | [InsightFace SCRFD](https://github.com/deepinsight/insightface/tree/master/detection/scrfd), ncnn files via [nihui/ncnn-android-scrfd](https://github.com/nihui/ncnn-android-scrfd) | **non-commercial research use only** (InsightFace model zoo terms) |
 | Inference engine | [Tencent/ncnn](https://github.com/Tencent/ncnn) | BSD-3-Clause |
 | JPEG codec | [libjpeg-turbo](https://libjpeg-turbo.org/) | IJG / BSD-3-Clause / zlib |

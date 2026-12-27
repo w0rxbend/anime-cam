@@ -10,8 +10,6 @@ namespace {
 
 constexpr std::string_view kDctNetLicence = "Apache-2.0 (DAMO DCT-Net, ModelScope)";
 constexpr std::string_view kFacePaintLicence = "MIT (bryandlee/animegan2-pytorch)";
-constexpr std::string_view kAnimeGanV3Licence =
-    "AnimeGANv3 licence (non-commercial use only) - https://github.com/TachibanaYoshino/AnimeGANv3#scroll-license";
 
 constexpr StyleInfo dctnet(std::string_view name, std::string_view label, std::string_view description,
                            std::string_view head, std::string_view bg) {
@@ -48,33 +46,9 @@ constexpr StyleInfo face_paint() {
     return s;
 }
 
-// AnimeGANv3 large Ghibli_c1: one network for the whole frame. The weights are
-// non-commercial, so they are never embedded; tools/convert/fetch_ghibli.sh
-// installs them.
-constexpr StyleInfo ghibli() {
-    StyleInfo s;
-    s.name = "ghibli";
-    s.label = "Ghibli";
-    s.description = "Ghibli-style full-frame cel look (AnimeGANv3 Ghibli_c1; optional download, non-commercial)";
-    s.head_model = "";
-    s.bg_model = "agv3_ghibli_c1";
-    s.kind = StyleInfo::Kind::FullFrame;
-    s.crop_size = 0;
-    s.color = StyleColor::Rgb;
-    s.range = StyleRange::SignedUnit;
-    s.licence = kAnimeGanV3Licence;
-    s.bg_size_multiple = 8;
-    s.default_bg_width = 512;
-    s.external = true;
-    s.install_script = "tools/convert/fetch_ghibli.sh";
-    return s;
-}
-
 constexpr std::string_view kDefaultStyleName = "artstyle";
 
-constexpr std::array<StyleInfo, 9> kStyles = {{
-    dctnet("anime", "Anime", "Japanese anime look with large eyes and flat shading",
-           "dctnet_anime_h", "dctnet_anime_bg"),
+constexpr std::array<StyleInfo, 6> kStyles = {{
     dctnet("3d", "3D", "Smooth 3D animation-film character",
            "dctnet_3d_h", "dctnet_3d_h"),
     dctnet("handdrawn", "Hand-drawn", "Hand-drawn cartoon with soft outlines",
@@ -83,12 +57,9 @@ constexpr std::array<StyleInfo, 9> kStyles = {{
            "dctnet_sketch_h", "dctnet_sketch_h"),
     dctnet("artstyle", "Art style", "Bold painted art-poster look",
            "dctnet_artstyle_h", "dctnet_artstyle_h"),
-    dctnet("design", "Design", "Clean vector-like character design",
-           "dctnet_design_h", "dctnet_design_bg"),
     dctnet("illustration", "Illustration", "Detailed storybook illustration",
            "dctnet_illustration_h", "dctnet_illustration_h"),
     face_paint(),
-    ghibli(),
 }};
 
 void append_json_string(std::string& out, std::string_view sv) {
@@ -139,8 +110,8 @@ bool is_valid_region(std::string_view region) {
 }
 
 bool model_input_size(int frame_w, int frame_h, int target_width, int multiple, int& out_w, int& out_h) {
-    constexpr int kMinSide = 32;   // Stylizer::kMinSide
-    constexpr int kMaxSide = 2048; // Stylizer::kMaxSide
+    constexpr int kMinSide = kStyleMinSide;
+    constexpr int kMaxSide = kStyleMaxSide;
     if (frame_w <= 0 || frame_h <= 0 || target_width <= 0 || multiple <= 0 || multiple > kMinSide) {
         return false;
     }
@@ -190,8 +161,6 @@ std::string styles_json_array() {
         out += std::to_string(s.crop_size);
         out += ",\"licence\":";
         append_json_string(out, s.licence);
-        out += s.full_frame() ? ",\"kind\":\"frame\"" : ",\"kind\":\"face\"";
-        out += s.external ? ",\"external\":true" : ",\"external\":false";
         out.push_back('}');
     }
     out.push_back(']');

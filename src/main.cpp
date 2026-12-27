@@ -13,6 +13,7 @@
 #include "capture/v4l2_output.hpp"
 #include "cli_runtime.hpp"
 #include "core/format_utils.hpp"
+#include "features/backdrop.hpp"
 #include "features/image_ops.hpp"
 #include "features/style_registry.hpp"
 #include "pipeline/frame_processor.hpp"
@@ -25,12 +26,13 @@
 #include "vision/types.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <cinttypes>
-#include <cmath>
 #include <csignal>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -38,7 +40,10 @@
 #include <iostream>
 #include <memory>
 #include <poll.h>
+#include <random>
+#include <sstream>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <unistd.h>
 #include <vector>
@@ -72,6 +77,11 @@ void install_signal_handlers() {
     ::sigaction(SIGPIPE, &ign, nullptr);
 }
 
+// Every fatal diagnostic goes to stderr in this one shape.
+void report_error(std::string_view message) {
+    std::cerr << "Error: " << message << "\n";
+}
+
 using Clock = std::chrono::steady_clock;
 
 int64_t steady_now_ms() {
@@ -91,39 +101,61 @@ void print_version() {
 void print_styles(const acam::ModelStore& store) {
     std::cout << "Styles (--style <name>, or POST /api/control?style=<name>):\n";
     for (const acam::StyleInfo& s : acam::all_styles()) {
-        const std::string_view main_model = s.full_frame() ? s.bg_model : s.head_model;
-        const bool available = store.style_available(s);
-        const bool embedded = store.is_embedded(main_model) &&
+        const bool embedded = store.is_embedded(s.head_model) &&
                               (!s.has_background_model() || store.is_embedded(s.bg_model));
         std::string where;
-        if (s.external) {
-            where = available ? "external: installed (" + store.source_of(main_model) + ")"
-                              : "external: not installed \u2014 run " + std::string(s.install_script);
-        } else if (embedded) {
+        if (embedded) {
             where = "embedded: yes";
-        } else if (available) {
-            where = "embedded: no (" + store.source_of(main_model) + ")";
+        } else if (store.style_available(s)) {
+            where = "embedded: no (" + store.source_of(s.head_model) + ")";
         } else {
             where = "embedded: no (MISSING from " + store.models_dir() + ")";
         }
         std::printf("  %-13s %s%s\n", std::string(s.name).c_str(), std::string(s.description).c_str(),
                     s.name == acam::default_style().name ? " (default)" : "");
-        const char* background = s.full_frame() ? "whole frame (no face model, no --region)"
-                                 : s.has_background_model() ? "yes" : "no (camera image is kept)";
+        const char* background = s.has_background_model() ? "yes" : "no (camera image is kept)";
         std::printf("  %-13s background model: %s | %s | licence: %s\n", "", background, where.c_str(),
                     std::string(s.licence).c_str());
     }
     std::cout << "Background modes (--background): stylized (default), original\n"
               << "Regions (--region): face (default), eyes (only the eyes are replaced; no background model)\n"
+              << "Virtual backgrounds and face smoothing run before any style: see --list-backdrops\n"
+              << std::flush;
+}
+
+void print_backdrops() {
+    std::cout << "Virtual backgrounds (--backdrop <what>, or POST /api/control?backdrop=<what>):\n";
+    for (const acam::BackdropInfo& b : acam::backdrop_registry()) {
+        const std::string name = b.kind == acam::BackdropKind::None ? "off" : std::string(b.name);
+        std::printf("  %-13s %s%s%s\n", name.c_str(), std::string(b.description).c_str(),
+                    b.animated ? " (animated)" : "", b.kind == acam::BackdropKind::None ? " (default)" : "");
+    }
+    std::cout << "  blur:<n>      Blur with a strength of 0.1 (light) .. 4 (very strong); blur = blur:1\n"
+              << "  #rrggbb       One solid colour; also green, blue, black, white, gray\n"
+              << "                (over HTTP the '#' is written %23)\n"
+              << "  <file.jpg>    A JPEG picture, scaled to cover the frame (command line only)\n"
+              << "The backdrop is put behind you before the style runs, so the style redraws it too.\n"
+              << "Person-mask networks (--matting-model): ";
+    bool first = true;
+    for (const char* stem : {acam::kMattingModelName, acam::kPersonSegModelName}) {
+        std::cout << (first ? "" : ", ") << stem
+                  << (acam::find_embedded_model(stem) != nullptr ? " (embedded: yes)" : " (embedded: no)");
+        first = false;
+    }
+    std::cout << "\n"
+              << "Animated backdrops loop every " << static_cast<int>(acam::kBackdropLoopSeconds) << " s.\n"
               << std::flush;
 }
 
 acam::InputWaitStatus wait_for_stdin_ready() {
+    // Short slices so a stop request is noticed even if the signal arrived
+    // just before poll() was entered.
+    constexpr int kPollSliceMs = 100;
     while (!stop_requested()) {
         pollfd pfd{};
         pfd.fd = STDIN_FILENO;
         pfd.events = POLLIN;
-        const int pr = ::poll(&pfd, 1, 100);
+        const int pr = ::poll(&pfd, 1, kPollSliceMs);
         if (pr > 0) {
             if ((pfd.revents & POLLNVAL) != 0 ||
                 ((pfd.revents & POLLERR) != 0 && (pfd.revents & POLLIN) == 0)) {
@@ -154,8 +186,20 @@ bool select_live_device(const acam::AppConfig& cfg, std::string& chosen_path, st
     return acam::select_device(cfg.device, io, chosen_path, err);
 }
 
-acam::ProcessorOptions make_processor_options(const acam::AppConfig& cfg, bool one_shot) {
+// What --backdrop asked for: the parsed spec and, for a file, its pixels.
+struct BackdropChoice {
+    acam::BackdropSpec spec{};
+    acam::FrameRGB image;
+};
+
+acam::ProcessorOptions make_processor_options(const acam::AppConfig& cfg, bool one_shot,
+                                              const BackdropChoice& backdrop) {
     acam::ProcessorOptions opt;
+    const bool backdrop_on = backdrop.spec.kind != acam::BackdropKind::None;
+    opt.matting_model = cfg.matting_model;
+    opt.load_segmenter = !one_shot || backdrop_on; // live: any backdrop may be switched on later
+    opt.backdrop_required = backdrop_on;
+    opt.backdrop_time = static_cast<double>(cfg.backdrop_time);
     opt.stylizer = acam::InferenceOptions{!cfg.use_cpu, cfg.gpu, !cfg.fp32, cfg.threads};
     if (cfg.detect_gpu && !cfg.use_cpu) {
         opt.detector = opt.stylizer;
@@ -164,8 +208,10 @@ acam::ProcessorOptions make_processor_options(const acam::AppConfig& cfg, bool o
         // leaves the Vulkan queue to the stylizers.
         opt.detector = acam::InferenceOptions{false, -1, true, std::min(2, cfg.threads)};
     }
+    // validate_app_config() already reduced the name to a known one; anything
+    // else would keep the default.
     acam::FaceModelKind kind = acam::FaceModelKind::Scrfd2_5gKps;
-    acam::parse_face_model_kind(cfg.face_model, kind);
+    (void)acam::parse_face_model_kind(cfg.face_model, kind);
     opt.face_model = kind;
     opt.face_size = cfg.face_size;
     opt.face_conf = cfg.face_conf;
@@ -174,7 +220,6 @@ acam::ProcessorOptions make_processor_options(const acam::AppConfig& cfg, bool o
     opt.max_faces = cfg.max_faces;
     opt.style_size = cfg.style_size;
     opt.bg_width = cfg.bg_width;
-    opt.bg_width_explicit = cfg.bg_width_set;
     opt.bg_every = cfg.bg_every;
     opt.threads = cfg.threads;
     opt.one_shot = one_shot;
@@ -206,21 +251,10 @@ bool check_gpu_request(const acam::AppConfig& cfg, std::string& err) {
     return true;
 }
 
-// ---------------------------------------------------------------------------
-// One-shot --image mode
-// ---------------------------------------------------------------------------
-
-int run_image_mode(const acam::AppConfig& cfg, const acam::ModelStore& store, const acam::StyleInfo& style) {
-    std::string err;
-    acam::FrameRGB frame;
-    if (!acam::load_jpeg_file(cfg.image_path, frame, err)) {
-        std::cerr << "Error: " << err << "\n";
-        return 1;
-    }
-    const int w = frame.width;
-    const int h = frame.height;
-
-    acam::FrameProcessor processor(store, make_processor_options(cfg, true));
+// The render settings the command line asks for: the only settings of --image
+// mode, the initial ones of a live run.
+acam::RenderSettings make_render_settings(const acam::AppConfig& cfg, const acam::StyleInfo& style,
+                                          const BackdropChoice& backdrop) {
     acam::RenderSettings settings;
     settings.style = &style;
     settings.stylize = cfg.stylize;
@@ -228,17 +262,113 @@ int run_image_mode(const acam::AppConfig& cfg, const acam::ModelStore& store, co
     settings.mirror = cfg.mirror;
     settings.background_stylized = (cfg.background == acam::kBackgroundStylized);
     settings.eyes_only = (cfg.region == acam::kRegionEyes);
+    settings.backdrop = backdrop.spec;
+    settings.beauty = cfg.beauty;
+    settings.beauty_detail = cfg.beauty_detail;
+    return settings;
+}
 
-    acam::FrameRGB out;
-    acam::FrameStats stats;
+// Hands a --backdrop picture to the processor; a no-op for every other kind.
+// Prints the error itself.
+bool install_backdrop_image(acam::FrameProcessor& processor, const BackdropChoice& backdrop) {
+    if (backdrop.spec.kind != acam::BackdropKind::Image || processor.set_backdrop_image(backdrop.image)) {
+        return true;
+    }
+    std::cerr << "Error: could not use " << backdrop.spec.path << " as a backdrop\n";
+    return false;
+}
+
+// "sakura", "#00b140", "blur:2" ... and the file name for a picture.
+std::string backdrop_text(const acam::BackdropSpec& spec) {
+    return spec.kind == acam::BackdropKind::None ? std::string("off") : acam::backdrop_to_string(spec);
+}
+
+// ---------------------------------------------------------------------------
+// One-shot --image mode
+// ---------------------------------------------------------------------------
+
+// Loads what the one-shot run needs: the whole style pipeline, or with
+// --no-stylize only the detector and segmenter of the pre-style stage.
+// Prints the error itself.
+bool load_image_models(acam::FrameProcessor& processor, const acam::AppConfig& cfg,
+                       const acam::StyleInfo& style, const acam::RenderSettings& settings, int width,
+                       int height) {
+    std::string err;
+    const bool loaded =
+        cfg.stylize ? processor.load(style, settings.background_stylized && !settings.eyes_only, width, height, err)
+                    : processor.load_base(err);
+    if (!loaded) {
+        report_error(err);
+    }
+    return loaded;
+}
+
+void warn_if_no_face(const acam::AppConfig& cfg, const acam::FrameStats& stats) {
+    if (cfg.stylize && stats.faces == 0) {
+        std::cerr << "Warning: no face found in " << cfg.image_path
+                  << (stats.background_stylized ? "; only the background model was applied\n"
+                      : stats.backdrop          ? "; only the backdrop was applied\n"
+                                                : "; the image is unchanged\n");
+    } else if (cfg.beauty > 0.0f && stats.smoothed == 0) {
+        std::cerr << "Warning: no face found in " << cfg.image_path << "; nothing was smoothed\n";
+    }
+}
+
+void print_image_summary(const acam::AppConfig& cfg, const acam::StyleInfo& style, const BackdropChoice& backdrop,
+                         const acam::FrameProcessor& processor, const acam::FrameRGB& out,
+                         const acam::FrameStats& stats) {
+    std::cout << "Wrote " << cfg.out_path << " (" << out.width << "x" << out.height << ", style "
+              << (cfg.stylize ? style.name : std::string_view("off"));
     if (cfg.stylize) {
-        if (!processor.load(style, settings.background_stylized && !settings.eyes_only, w, h, err)) {
-            std::cerr << "Error: " << err << "\n";
+        std::cout << ", faces " << stats.faces << ", region " << (stats.eyes_only ? "eyes" : "face")
+                  << ", background " << (stats.background_stylized ? "stylized" : "original");
+    }
+    if (backdrop.spec.kind != acam::BackdropKind::None) {
+        std::cout << ", backdrop " << backdrop_text(backdrop.spec);
+    }
+    if (cfg.beauty > 0.0f) {
+        std::cout << ", smoothed faces " << stats.smoothed;
+    }
+    if (cfg.stylize) {
+        std::cout << ", " << processor.backend_label();
+    }
+    std::cout << ")\n";
+    if (cfg.verbose) {
+        std::printf("Timings  : detect %.1f ms, mask %.1f ms, backdrop+smoothing %.1f ms, background %.1f ms, "
+                    "head %.1f ms, composite %.1f ms, total %.1f ms\n",
+                    stats.detect_ms, stats.seg_ms, stats.pre_ms, stats.bg_ms, stats.head_ms,
+                    stats.composite_ms, stats.total_ms);
+    }
+    std::cout << std::flush;
+}
+
+int run_image_mode(const acam::AppConfig& cfg, const acam::ModelStore& store, const acam::StyleInfo& style,
+                   const BackdropChoice& backdrop) {
+    std::string err;
+    acam::FrameRGB frame;
+    if (!acam::load_jpeg_file(cfg.image_path, frame, err)) {
+        report_error(err);
+        return 1;
+    }
+
+    acam::FrameProcessor processor(store, make_processor_options(cfg, true, backdrop));
+    const bool backdrop_on = backdrop.spec.kind != acam::BackdropKind::None;
+    const bool pre_stage = backdrop_on || cfg.beauty > 0.0f;
+    if (!install_backdrop_image(processor, backdrop)) {
+        return 1;
+    }
+    const acam::RenderSettings settings = make_render_settings(cfg, style, backdrop);
+
+    // A plain --no-stylize copy needs no model at all.
+    if (cfg.stylize || pre_stage) {
+        if (!load_image_models(processor, cfg, style, settings, frame.width, frame.height)) {
             return 1;
         }
         if (stop_requested()) {
             return 0;
         }
+    }
+    if (cfg.stylize) {
         if (!cfg.use_cpu && !processor.uses_vulkan()) {
             std::cerr << "Warning: Vulkan is not usable here; stylizing on the CPU\n";
         }
@@ -247,40 +377,25 @@ int run_image_mode(const acam::AppConfig& cfg, const acam::ModelStore& store, co
                       << "Stylizer : " << processor.stylizer_label() << "\n";
         }
     }
+    if (cfg.verbose && backdrop_on) {
+        std::cout << "Matting  : " << processor.segmenter_label() << "\n";
+    }
+
+    acam::FrameRGB out;
+    acam::FrameStats stats;
     processor.process(frame, 0, settings, out, stats);
     const std::string warning = processor.take_runtime_warning();
     if (!warning.empty()) {
-        std::cerr << "Error: " << warning << "\n";
+        report_error(warning);
         return 1;
     }
-    if (cfg.stylize && stats.faces == 0 && !stats.full_frame) {
-        std::cerr << "Warning: no face found in " << cfg.image_path
-                  << (stats.background_stylized ? "; only the background model was applied\n"
-                                                : "; the image is unchanged\n");
-    }
+    warn_if_no_face(cfg, stats);
     if (!acam::save_jpeg_file(cfg.out_path, out, cfg.jpeg_quality, err)) {
-        std::cerr << "Error: " << err << "\n";
+        report_error(err);
         return 1;
     }
     if (!cfg.quiet) {
-        std::cout << "Wrote " << cfg.out_path << " (" << out.width << "x" << out.height << ", style "
-                  << (cfg.stylize ? style.name : std::string_view("off"));
-        if (stats.full_frame) {
-            std::cout << ", whole frame";
-        } else {
-            std::cout << ", faces " << stats.faces << ", region " << (stats.eyes_only ? "eyes" : "face")
-                      << ", background " << (stats.background_stylized ? "stylized" : "original");
-        }
-        if (cfg.stylize) {
-            std::cout << ", " << processor.backend_label();
-        }
-        std::cout << ")\n";
-        if (cfg.verbose) {
-            std::printf("Timings  : detect %.1f ms, background %.1f ms, head %.1f ms, composite %.1f ms, "
-                        "total %.1f ms\n",
-                        stats.detect_ms, stats.bg_ms, stats.head_ms, stats.composite_ms, stats.total_ms);
-        }
-        std::cout << std::flush;
+        print_image_summary(cfg, style, backdrop, processor, out, stats);
     }
     return 0;
 }
@@ -318,12 +433,40 @@ bool fit_cover(const acam::FrameRGB& src, int out_w, int out_h, int threads, aca
                                      out_w * 3, threads);
 }
 
+// Writes `items` (anything convertible to std::string_view) as a JSON array of strings.
+template <class Range>
+void write_json_string_array(std::ostringstream& os, const Range& items) {
+    os << "[";
+    bool first = true;
+    for (const auto& item : items) {
+        if (!first) {
+            os << ",";
+        }
+        first = false;
+        acam::write_json_string(os, item);
+    }
+    os << "]";
+}
+
+// Random per-process token for the "instance" field of /api/status.
+std::string make_instance_id() {
+    std::random_device rd;
+    const uint64_t value = (static_cast<uint64_t>(rd()) << 32) ^ static_cast<uint64_t>(rd());
+    char buf[17];
+    std::snprintf(buf, sizeof(buf), "%016" PRIx64, value);
+    return buf;
+}
+
 std::string build_info_json(const acam::AppConfig& cfg, const acam::ModelStore& store,
-                            const acam::FrameProcessor& processor, const std::string& source, int width,
-                            int height, int fps) {
+                            const acam::FrameProcessor& processor, const std::string& source,
+                            const std::string& instance, int width, int height, int fps) {
     auto os = acam::make_json_stream(2);
     os << "{\"ok\":true,\"name\":\"" << acam::kAppName << "\",\"version\":";
     acam::write_json_string(os, acam::app_version());
+    // Different in every run: a camera page that sees it change knows the server was
+    // restarted and sends the settings of its URL again.
+    os << ",\"instance\":";
+    acam::write_json_string(os, instance);
     os << ",\"backend\":";
     acam::write_json_string(os, processor.backend_label());
     os << ",\"detector\":";
@@ -332,41 +475,50 @@ std::string build_info_json(const acam::AppConfig& cfg, const acam::ModelStore& 
     acam::write_json_string(os, source);
     os << ",\"width\":" << width << ",\"height\":" << height << ",\"fps\":" << fps << ",\"loopback\":";
     acam::write_json_string(os, cfg.loopback);
-    os << ",\"embedded_models\":" << acam::embedded_model_count() << ",\"styles\":[";
     // Only styles that can actually be switched to: the /camera page cycles
     // through this list, and a switch to a missing model is reverted.
-    bool first = true;
+    std::vector<std::string_view> available_styles;
     for (const acam::StyleInfo& s : acam::all_styles()) {
-        if (!store.style_available(s)) {
-            continue;
+        if (store.style_available(s)) {
+            available_styles.push_back(s.name);
         }
-        if (!first) {
-            os << ",";
-        }
-        first = false;
-        acam::write_json_string(os, s.name);
     }
-    os << "],\"backgrounds\":[\"stylized\",\"original\"],\"regions\":[\"face\",\"eyes\"],\"style_info\":" << acam::styles_json_array() << "}";
+    os << ",\"embedded_models\":" << acam::embedded_model_count() << ",\"styles\":";
+    write_json_string_array(os, available_styles);
+    // The browser-source page of each of them; the URL parameters are listed at /help.
+    os << ",\"camera_urls\":{";
+    for (size_t i = 0; i < available_styles.size(); ++i) {
+        os << (i == 0 ? "" : ",");
+        acam::write_json_string(os, available_styles[i]);
+        os << ":";
+        acam::write_json_string(os, "/camera/" + std::string(available_styles[i]));
+    }
+    os << "}";
+    // "backdrops": what POST /api/control?backdrop= takes besides colours;
+    // empty when the person segmenter could not be loaded.
+    os << ",\"backgrounds\":";
+    write_json_string_array(os, std::array{acam::kBackgroundStylized, acam::kBackgroundOriginal});
+    os << ",\"regions\":";
+    write_json_string_array(os, std::array{acam::kRegionFace, acam::kRegionEyes});
+    os << ",\"backdrops\":";
+    write_json_string_array(os, acam::backdrop_choices(processor));
+    os << ",\"matting\":";
+    acam::write_json_string(os, processor.segmenter_label());
+    os << ",\"style_info\":" << acam::styles_json_array() << "}";
     return os.str();
 }
 
 class LiveApp {
 public:
-    LiveApp(const acam::AppConfig& cfg, const acam::ModelStore& store, const acam::StyleInfo& style)
-        : cfg_(cfg), store_(store), style_(style) {}
+    LiveApp(const acam::AppConfig& cfg, const acam::ModelStore& store, const acam::StyleInfo& style,
+            const BackdropChoice& backdrop)
+        : cfg_(cfg), store_(store), style_(style), backdrop_(backdrop) {}
 
     int run() {
         if (!open_source()) {
             return stop_requested() ? 0 : 1;
         }
-        std::string err;
-        const bool bg_stylized = (cfg_.background == acam::kBackgroundStylized);
-        processor_ = std::make_unique<acam::FrameProcessor>(store_, make_processor_options(cfg_, false));
-        if (!cfg_.quiet) {
-            std::cout << "Loading models ...\n" << std::flush;
-        }
-        if (!processor_->load(style_, true, width_, height_, err)) {
-            std::cerr << "Error: " << err << "\n";
+        if (!load_processor()) {
             return 1;
         }
         if (stop_requested()) {
@@ -375,48 +527,21 @@ public:
         if (!cfg_.use_cpu && !processor_->uses_vulkan()) {
             std::cerr << "Warning: Vulkan is not usable here; stylizing on the CPU (far from real time)\n";
         }
-
-        if (cfg_.serve) {
-            acam::ServerConfig scfg;
-            scfg.host = cfg_.host;
-            scfg.port = cfg_.port;
-            scfg.snapshot_wait_ms = kSnapshotWaitMs;
-            bool started = false;
-            {
-                acam::ScopedStopSignalMask sig_mask;
-                started = server_.start(scfg, err);
-            }
-            if (!started) {
-                std::cerr << "Error: " << err << "\n";
-                return 1;
-            }
-            server_.set_info_json(build_info_json(cfg_, store_, *processor_, source_label_, width_, height_, fps_));
+        if (!processor_->backdrop_available()) {
+            std::cerr << "Warning: no virtual background in this run: "
+                      << processor_->backdrop_unavailable_reason() << "\n";
         }
-        if (!cfg_.loopback.empty()) {
-            if ((width_ % 2) != 0) {
-                std::cerr << "Error: --loopback needs an even frame width (got " << width_ << ")\n";
-                return 1;
-            }
-            if (!loopback_.open(cfg_.loopback, width_, height_, fps_, err)) {
-                std::cerr << "Error: " << err << "\n";
-                return 1;
-            }
+        if (!start_server() || !open_loopback()) {
+            return 1;
         }
 
-        acam::RenderSettings initial;
-        initial.style = &style_;
-        initial.stylize = cfg_.stylize;
-        initial.strength = cfg_.strength;
-        initial.mirror = cfg_.mirror;
-        initial.background_stylized = bg_stylized;
-        initial.eyes_only = (cfg_.region == acam::kRegionEyes);
         acam::LiveOptions lopt;
         lopt.jpeg_quality = cfg_.jpeg_quality;
         lopt.max_frames = static_cast<uint64_t>(std::max(0, cfg_.max_frames));
         lopt.always_process = cfg_.max_frames > 0;
         pipeline_ = std::make_unique<acam::LivePipeline>(
             *processor_, cfg_.serve ? &server_ : nullptr, cfg_.loopback.empty() ? nullptr : &loopback_, lopt,
-            initial);
+            make_render_settings(cfg_, style_, backdrop_));
 
         print_banner();
         pipeline_->start();
@@ -432,7 +557,7 @@ public:
         camera_.close();
         print_messages();
         print_summary(final_status, elapsed);
-        return exit_code_;
+        return 0;
     }
 
 private:
@@ -441,7 +566,7 @@ private:
         if (!cfg_.test_source.empty()) {
             acam::FrameRGB image;
             if (!acam::load_jpeg_file(cfg_.test_source, image, err)) {
-                std::cerr << "Error: " << err << "\n";
+                report_error(err);
                 return false;
             }
             if (!fit_cover(image, cfg_.width, cfg_.height, cfg_.threads, test_frame_)) {
@@ -457,18 +582,83 @@ private:
         }
         if (!select_live_device(cfg_, device_path_, err)) {
             if (!stop_requested()) {
-                std::cerr << "Error: " << err << "\n";
+                report_error(err);
             }
             return false;
         }
         if (!camera_.open(device_path_, cfg_.width, cfg_.height, cfg_.fps, err)) {
-            std::cerr << "Error: " << err << "\n";
+            report_error(err);
             return false;
         }
         width_ = camera_.width();
         height_ = camera_.height();
         fps_ = camera_.fps();
         source_label_ = device_path_;
+        return true;
+    }
+
+    // The three setup steps below print their own error and return false.
+
+    bool load_processor() {
+        processor_ = std::make_unique<acam::FrameProcessor>(store_, make_processor_options(cfg_, false, backdrop_));
+        if (!install_backdrop_image(*processor_, backdrop_)) {
+            return false;
+        }
+        if (!cfg_.quiet) {
+            std::cout << "Loading models ...\n" << std::flush;
+        }
+        std::string err;
+        if (!processor_->load(style_, true, width_, height_, err)) {
+            report_error(err);
+            return false;
+        }
+        return true;
+    }
+
+    // No-op with --no-server.
+    bool start_server() {
+        if (!cfg_.serve) {
+            return true;
+        }
+        acam::ServerConfig scfg;
+        scfg.host = cfg_.host;
+        scfg.port = cfg_.port;
+        scfg.snapshot_wait_ms = kSnapshotWaitMs;
+        // Every registered style has its page; one whose models are missing reports that
+        // in the page's debug HUD instead of answering 404.
+        for (const acam::StyleInfo& s : acam::all_styles()) {
+            scfg.camera_styles.emplace_back(s.name);
+        }
+        std::string err;
+        bool started = false;
+        {
+            // The server's threads must not receive SIGINT/SIGTERM.
+            acam::ScopedStopSignalMask sig_mask;
+            started = server_.start(scfg, err);
+        }
+        if (!started) {
+            report_error(err);
+            return false;
+        }
+        server_.set_info_json(build_info_json(cfg_, store_, *processor_, source_label_, make_instance_id(),
+                                              width_, height_, fps_));
+        return true;
+    }
+
+    // No-op without --loopback.
+    bool open_loopback() {
+        if (cfg_.loopback.empty()) {
+            return true;
+        }
+        if ((width_ % 2) != 0) {
+            std::cerr << "Error: --loopback needs an even frame width (got " << width_ << ")\n";
+            return false;
+        }
+        std::string err;
+        if (!loopback_.open(cfg_.loopback, width_, height_, fps_, err)) {
+            report_error(err);
+            return false;
+        }
         return true;
     }
 
@@ -484,19 +674,23 @@ private:
                       << fps_ << " FPS test camera\n";
         }
         std::cout << "Backend  : " << processor_->backend_label() << "\n"
-                  << "Style    : " << style_.name;
-        if (style_.full_frame()) {
-            std::cout << " (whole frame";
-        } else {
-            std::cout << " (region " << cfg_.region << ", background "
-                      << (cfg_.region == acam::kRegionEyes ? "original" : cfg_.background.c_str());
+                  << "Style    : " << style_.name << " (region " << cfg_.region << ", background "
+                  << (cfg_.region == acam::kRegionEyes ? "original" : cfg_.background.c_str())
+                  << ", strength " << cfg_.strength << (cfg_.stylize ? "" : ", stylize OFF") << ")\n";
+        if (backdrop_.spec.kind != acam::BackdropKind::None || cfg_.beauty > 0.0f) {
+            std::cout << "Pre-style: backdrop " << backdrop_text(backdrop_.spec) << ", face smoothing ";
+            if (cfg_.beauty > 0.0f) {
+                std::cout << cfg_.beauty;
+            } else {
+                std::cout << "off";
+            }
+            std::cout << "\n";
         }
-        std::cout << ", strength " << cfg_.strength << (cfg_.stylize ? "" : ", stylize OFF") << ")\n";
         if (cfg_.verbose) {
             std::cout << "Detector : " << processor_->detector_label() << "\n"
+                      << "Matting  : " << processor_->segmenter_label() << "\n"
                       << "Stylizer : " << processor_->stylizer_label() << "\n"
-                      << "Models   : "
-                      << store_.source_of(style_.full_frame() ? style_.bg_model : style_.head_model) << "\n";
+                      << "Models   : " << store_.source_of(style_.head_model) << "\n";
         }
         if (!cfg_.loopback.empty()) {
             std::cout << "Loopback : " << loopback_.path() << " (" << loopback_.width() << "x"
@@ -510,7 +704,11 @@ private:
                              "controls; there is no login\n";
             }
             const std::string base = server_.base_url(); // ends with '/'
-            std::cout << "OBS Browser Source : " << base << "camera   (options: ?debug=1 | ?fit=contain | ?mirror=1)\n"
+            std::cout << "OBS Browser Source : " << base << "camera/<style>   e.g. " << base << "camera/"
+                      << style_.name << "?backdrop=sakura&beauty=0.5\n"
+                      << "                     styles: " << acam::style_names_csv() << "; " << base
+                      << "camera keeps the current one\n"
+                      << "                     every setting is a URL parameter, listed at " << base << "help\n"
                       << "MJPEG stream       : " << base << "video    (snapshot: " << base << "snapshot.jpg)\n"
                       << "Control            : curl -X POST '" << base << "api/control?style=3d'   (status: "
                       << base << "api/state)\n";
@@ -542,24 +740,26 @@ private:
         const bool tty = ::isatty(STDOUT_FILENO) != 0;
         const int64_t now = steady_now_ms();
         if (!tty) {
-            if (!cfg_.verbose || now - last_status_ms_ < 2000) {
+            if (!cfg_.verbose || now - last_status_ms_ < kLogStatusIntervalMs) {
                 return;
             }
-        } else if (now - last_status_ms_ < 250) {
+        } else if (now - last_status_ms_ < kTtyStatusIntervalMs) {
             return;
         }
         last_status_ms_ = now;
-        char line[320];
+        char line[400];
         if (st.idle) {
             std::snprintf(line, sizeof(line), "[frame %6" PRIu64 "] idle - no viewer (capture %.0f FPS)",
                           st.frames, capture_fps_);
         } else {
             std::snprintf(line, sizeof(line),
-                          "[frame %6" PRIu64 "] %4.1f FPS | detect %.1f bg %.1f head %.1f mix %.1f = %.1f ms"
-                          " | %s%s%s | faces %d | viewers %d",
-                          st.frames, st.fps, st.detect_ms, st.bg_ms, st.head_ms, st.composite_ms,
-                          st.stylize_ms, st.stylize ? st.active_style.c_str() : "off",
-                          (st.stylize && st.eyes_only) ? " eyes" : "", st.loading ? " (loading)" : "", st.faces,
+                          "[frame %6" PRIu64 "] %4.1f FPS | detect %.1f mask %.1f pre %.1f bg %.1f head %.1f"
+                          " mix %.1f = %.1f ms | %s%s%s%s%s | faces %d | viewers %d",
+                          st.frames, st.fps, st.detect_ms, st.seg_ms, st.pre_ms, st.bg_ms, st.head_ms,
+                          st.composite_ms, st.stylize_ms, st.stylize ? st.active_style.c_str() : "off",
+                          (st.stylize && st.eyes_only) ? " eyes" : "", st.loading ? " (loading)" : "",
+                          st.backdrop == "none" ? "" : (" + " + st.backdrop).c_str(),
+                          st.beauty > 0.0f ? " + smoothing" : "", st.faces,
                           cfg_.serve ? server_.video_client_count() : 0);
         }
         if (tty) {
@@ -582,9 +782,10 @@ private:
         }
         std::printf("\n");
         if (st.stylized_frames > 0) {
-            std::printf("Average per stylized frame: detect %.1f ms, background %.1f ms, head %.1f ms, "
-                        "composite %.1f ms, total %.1f ms\n",
-                        st.avg_detect_ms, st.avg_bg_ms, st.avg_head_ms, st.avg_composite_ms, st.avg_total_ms);
+            std::printf("Average per processed frame: detect %.1f ms, mask %.1f ms, backdrop+smoothing %.1f ms, "
+                        "background %.1f ms, head %.1f ms, composite %.1f ms, total %.1f ms\n",
+                        st.avg_detect_ms, st.avg_seg_ms, st.avg_pre_ms, st.avg_bg_ms, st.avg_head_ms,
+                        st.avg_composite_ms, st.avg_total_ms);
         }
         std::fflush(stdout);
     }
@@ -599,13 +800,13 @@ private:
             }
         }
         const int64_t now = steady_now_ms();
-        if (now - fps_window_start_ms_ >= 500) {
+        if (now - fps_window_start_ms_ >= kFpsWindowMs) {
             capture_fps_ = static_cast<double>(fps_window_frames_) * 1000.0 /
                            static_cast<double>(now - fps_window_start_ms_);
             fps_window_frames_ = 0;
             fps_window_start_ms_ = now;
         }
-        if (now - last_telemetry_ms_ >= 250) {
+        if (now - last_telemetry_ms_ >= kTelemetryIntervalMs) {
             last_telemetry_ms_ = now;
             if (cfg_.serve) {
                 server_.publish_state(pipeline_->telemetry_json(capture_fps_));
@@ -632,11 +833,9 @@ private:
             }
             service();
             const int64_t now = steady_now_ms();
-            if (!last_good_.data.empty() && now - last_keepalive_ms_ >= 500) {
+            if (!last_good_.data.empty() && now - last_keepalive_ms_ >= kKeepaliveIntervalMs) {
                 last_keepalive_ms_ = now;
-                frame_.rgb.width = last_good_.width;
-                frame_.rgb.height = last_good_.height;
-                frame_.rgb.data = last_good_.data;
+                frame_.rgb = last_good_; // copy; reuses its capacity
                 frame_.t_ms = now;
                 pipeline_->submit(frame_);
             }
@@ -644,7 +843,7 @@ private:
             if (remaining <= 0) {
                 return true;
             }
-            std::this_thread::sleep_for(std::chrono::milliseconds(std::min<int64_t>(remaining, 50)));
+            std::this_thread::sleep_for(std::chrono::milliseconds(std::min(remaining, kSleepSliceMs)));
         }
     }
 
@@ -686,11 +885,9 @@ private:
         }
         std::string err;
         const int64_t t0 = steady_now_ms();
-        if (camera_.grab_rgb(frame_.rgb, 250, err)) {
+        if (camera_.grab_rgb(frame_.rgb, kGrabTimeoutMs, err)) {
             health_.record_success();
-            last_good_.width = frame_.rgb.width;
-            last_good_.height = frame_.rgb.height;
-            last_good_.data = frame_.rgb.data; // copy; reuses its capacity
+            last_good_ = frame_.rgb; // copy; reuses its capacity
             submit_frame();
             return;
         }
@@ -722,13 +919,12 @@ private:
         }
         while (now < next_tick && !stop_requested()) {
             const auto remaining = next_tick - now;
-            std::this_thread::sleep_for(std::min<Clock::duration>(remaining, std::chrono::milliseconds(50)));
+            std::this_thread::sleep_for(
+                std::min<Clock::duration>(remaining, std::chrono::milliseconds(kSleepSliceMs)));
             now = Clock::now();
         }
         next_tick += period;
-        frame_.rgb.width = test_frame_.width;
-        frame_.rgb.height = test_frame_.height;
-        frame_.rgb.data = test_frame_.data;
+        frame_.rgb = test_frame_; // copy; reuses its capacity
         submit_frame();
     }
 
@@ -750,6 +946,15 @@ private:
     }
 
     static constexpr int64_t kLostCameraRetryMs = 2000;
+    static constexpr int kGrabTimeoutMs = 250;
+    // Longest single sleep, so a stop request is acted on quickly.
+    static constexpr int64_t kSleepSliceMs = 50;
+    // While the camera is gone the last good frame is re-published this often.
+    static constexpr int64_t kKeepaliveIntervalMs = 500;
+    static constexpr int64_t kFpsWindowMs = 500; // capture FPS averaging window
+    static constexpr int64_t kTelemetryIntervalMs = 250;
+    static constexpr int64_t kTtyStatusIntervalMs = 250; // status line rewritten in place
+    static constexpr int64_t kLogStatusIntervalMs = 2000; // one line each when stdout is not a terminal
     // Without a viewer a snapshot request starts its own frame; on the CPU
     // backend that frame takes seconds.
     static constexpr int kSnapshotWaitMs = 5000;
@@ -757,6 +962,7 @@ private:
     const acam::AppConfig& cfg_;
     const acam::ModelStore& store_;
     const acam::StyleInfo& style_;
+    const BackdropChoice& backdrop_;
 
     acam::V4L2Camera camera_;
     acam::CaptureHealth health_;
@@ -781,14 +987,13 @@ private:
     uint64_t fps_window_frames_ = 0;
     double capture_fps_ = 0.0;
     bool status_line_open_ = false;
-    int exit_code_ = 0;
 };
 
 int run(int argc, char** argv) {
     acam::AppConfig cfg;
     std::string err;
     if (!acam::parse_cli_args(argc, argv, cfg, err)) {
-        std::cerr << "Error: " << err << "\n";
+        report_error(err);
         return 2;
     }
     if (cfg.show_help) {
@@ -802,9 +1007,12 @@ int run(int argc, char** argv) {
     const acam::ModelStore store(cfg.models_dir, argc > 0 ? argv[0] : nullptr);
     if (cfg.list_styles) {
         print_styles(store);
-        if (!cfg.list_devices) {
-            return 0;
-        }
+    }
+    if (cfg.list_backdrops) {
+        print_backdrops();
+    }
+    if ((cfg.list_styles || cfg.list_backdrops) && !cfg.list_devices) {
+        return 0;
     }
     if (cfg.list_devices) {
         acam::print_devices(acam::list_video_devices());
@@ -817,8 +1025,15 @@ int run(int argc, char** argv) {
                   << ")\n";
         return 2;
     }
-    if (style->external && cfg.stylize && !store.style_available(*style)) {
-        std::cerr << "Error: " << store.style_missing_error(*style) << "\n";
+
+    BackdropChoice backdrop;
+    if (!acam::parse_backdrop(cfg.backdrop, backdrop.spec, err)) {
+        std::cerr << "Error: --backdrop: " << err << "\n";
+        return 2;
+    }
+    if (backdrop.spec.kind == acam::BackdropKind::Image &&
+        !acam::load_jpeg_file(backdrop.spec.path, backdrop.image, err)) {
+        std::cerr << "Error: --backdrop: " << err << " (a backdrop picture must be a JPEG file)\n";
         return 1;
     }
 
@@ -827,15 +1042,15 @@ int run(int argc, char** argv) {
         // ncnn creates its Vulkan instance (and driver threads) on first use.
         acam::ScopedStopSignalMask sig_mask;
         if (!check_gpu_request(cfg, err)) {
-            std::cerr << "Error: " << err << "\n";
+            report_error(err);
             return 1;
         }
     }
 
     if (!cfg.image_path.empty()) {
-        return run_image_mode(cfg, store, *style);
+        return run_image_mode(cfg, store, *style, backdrop);
     }
-    LiveApp app(cfg, store, *style);
+    LiveApp app(cfg, store, *style, backdrop);
     return app.run();
 }
 
@@ -845,10 +1060,10 @@ int main(int argc, char** argv) {
     try {
         return run(argc, argv);
     } catch (const std::exception& e) {
-        std::cerr << "Error: " << e.what() << "\n";
+        report_error(e.what());
         return 1;
     } catch (...) {
-        std::cerr << "Error: unexpected failure\n";
+        report_error("unexpected failure");
         return 1;
     }
 }

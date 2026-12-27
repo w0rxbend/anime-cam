@@ -37,7 +37,7 @@ struct Affine {
 
     // Inverse computed in double precision. Returns false (out untouched) when
     // the matrix is singular or not finite.
-    bool invert(Affine& out) const;
+    [[nodiscard]] bool invert(Affine& out) const;
 
     // outer(inner(p)).
     static Affine compose(const Affine& outer, const Affine& inner);
@@ -66,28 +66,30 @@ inline CropSpec crop_spec_for(const StyleInfo& style) {
 // scaling. Needs >= 2 point pairs (the common prefix of both spans is used).
 // Returns false, leaving out untouched, for non-finite input, coincident source
 // points, or a collapsed (zero-scale) solution.
-bool estimate_similarity(std::span<const Vec2> src, std::span<const Vec2> dst, Affine& out);
+[[nodiscard]] bool estimate_similarity(std::span<const Vec2> src, std::span<const Vec2> dst, Affine& out);
 
 // Double-precision core of the above. Points are interleaved x,y; out is
 // {a, b, tx, c, d, ty}.
-bool estimate_similarity_d(const double* src_xy, const double* dst_xy, int n, double out[6]);
+[[nodiscard]] bool estimate_similarity_d(const double* src_xy, const double* dst_xy, int n, double out[6]);
 
 // Reference landmark positions inside the crop.
 Landmarks5 dctnet_reference_points(int size = 288, float ratio = 0.75f);
 Landmarks5 ffhq_reference_points(int size, float scale = 1.0f);
+// Dispatch on spec.kind.
+Landmarks5 crop_reference_points(const CropSpec& spec);
 
 // FRAME -> CROP transform of the official DCT-Net head crop: the inverse of the
 // least-squares fit reference -> landmarks (matlab cp2tform semantics, which is
 // not the forward fit landmarks -> reference).
-bool dctnet_crop_transform(const Landmarks5& landmarks, Affine& frame_to_crop,
+[[nodiscard]] bool dctnet_crop_transform(const Landmarks5& landmarks, Affine& frame_to_crop,
                            int size = 288, float ratio = 0.75f);
 
 // FRAME -> CROP transform of the facexlib FFHQ crop: forward least-squares fit
 // landmarks -> template(size, scale).
-bool ffhq_crop_transform(const Landmarks5& landmarks, int size, float scale, Affine& frame_to_crop);
+[[nodiscard]] bool ffhq_crop_transform(const Landmarks5& landmarks, int size, float scale, Affine& frame_to_crop);
 
 // Dispatch on spec.kind.
-bool crop_transform(const CropSpec& spec, const Landmarks5& landmarks, Affine& frame_to_crop);
+[[nodiscard]] bool crop_transform(const CropSpec& spec, const Landmarks5& landmarks, Affine& frame_to_crop);
 
 // A crop placement expressed as the similarity CROP -> FRAME:
 //   frame = exp(log_scale) * R(rotation) * (crop - (size/2, size/2)) + (cx, cy)
@@ -100,10 +102,10 @@ struct CropPose {
 };
 
 // Double-precision pose of the crop for a landmark set. False on degenerate input.
-bool crop_pose(const CropSpec& spec, const Landmarks5& landmarks, CropPose& pose);
+[[nodiscard]] bool crop_pose(const CropSpec& spec, const Landmarks5& landmarks, CropPose& pose);
 
 // Build both directions of the transform from a pose (computed in double, each
 // direction rounded to float independently). False when the pose is not finite.
-bool pose_to_transforms(const CropPose& pose, int crop_size, Affine& crop_to_frame, Affine& frame_to_crop);
+[[nodiscard]] bool pose_to_transforms(const CropPose& pose, int crop_size, Affine& crop_to_frame, Affine& frame_to_crop);
 
 } // namespace acam

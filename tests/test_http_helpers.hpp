@@ -5,8 +5,12 @@
 
 #include <arpa/inet.h>
 #include <cerrno>
+#include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
+#include <dirent.h>
+#include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <netinet/in.h>
@@ -16,6 +20,32 @@
 #include <unistd.h>
 
 namespace test_http {
+
+// Reads until "\n\n" (the end of an SSE event) has arrived or the peer stops sending.
+inline std::string recv_until_double_lf(int fd) {
+    std::string out;
+    char buf[2048];
+    for (int i = 0; i < 16 && out.find("\n\n") == std::string::npos; ++i) {
+        const ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+        if (n <= 0) break;
+        out.append(buf, static_cast<size_t>(n));
+    }
+    return out;
+}
+
+// Number of descriptors this process has open, for leak checks.
+inline size_t count_open_fds() {
+    DIR* dp = ::opendir("/proc/self/fd");
+    CHECK(dp != nullptr);
+    size_t count = 0;
+    while (dirent* ent = ::readdir(dp)) {
+        if (std::strcmp(ent->d_name, ".") != 0 && std::strcmp(ent->d_name, "..") != 0) {
+            ++count;
+        }
+    }
+    ::closedir(dp);
+    return count;
+}
 
 inline int connect_local(int port, int timeout_sec = 2) {
     int fd = ::socket(AF_INET, SOCK_STREAM, 0);
@@ -94,7 +124,7 @@ inline int start_test_server(acam::StreamServer& srv, acam::ServerConfig scfg, i
     std::exit(1);
 }
 
-inline std::string read_file_all(const std::string& path) {
+inline std::string read_file_all(const std::filesystem::path& path) {
     std::ifstream ifs(path, std::ios::binary);
     std::ostringstream oss;
     oss << ifs.rdbuf();

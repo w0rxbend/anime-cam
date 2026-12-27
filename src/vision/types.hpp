@@ -36,7 +36,7 @@ constexpr const char* face_model_name(FaceModelKind kind) {
     return kind == FaceModelKind::Scrfd10gKps ? "scrfd_10g_kps" : "scrfd_2.5g_kps";
 }
 
-constexpr bool parse_face_model_kind(std::string_view name, FaceModelKind& out) {
+[[nodiscard]] constexpr bool parse_face_model_kind(std::string_view name, FaceModelKind& out) {
     if (name == "scrfd_2.5g_kps") {
         out = FaceModelKind::Scrfd2_5gKps;
         return true;

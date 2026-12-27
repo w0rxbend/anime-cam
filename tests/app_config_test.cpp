@@ -1,5 +1,6 @@
 #include "app_config.hpp"
 #include "core/format_utils.hpp"
+#include "test_helpers.hpp"
 #include "test_macros.hpp"
 
 #include <cmath>
@@ -50,9 +51,7 @@ std::string parse_err(std::initializer_list<const char*> args) {
     return err;
 }
 
-bool contains(const std::string& haystack, const char* needle) {
-    return haystack.find(needle) != std::string::npos;
-}
+using test_helpers::contains;
 
 std::string capture_help(const char* argv0) {
     std::ostringstream sink;
@@ -74,8 +73,9 @@ void test_defaults() {
     CHECK(cfg.strength == 1.0f);
     CHECK(cfg.background == "stylized");
     CHECK(cfg.bg_width == 640 && cfg.bg_every == 1 && cfg.max_faces == 1);
-    CHECK(!cfg.bg_width_set);
     CHECK(cfg.region == "face");
+    CHECK(cfg.backdrop == "off" && cfg.backdrop_time == 0.0f && !cfg.list_backdrops);
+    CHECK(cfg.beauty == 0.0f && cfg.beauty_detail == 0.35f && cfg.matting_model == "auto");
     CHECK(cfg.test_source.empty() && !cfg.detect_gpu);
     CHECK(cfg.stylize && !cfg.mirror);
     CHECK(cfg.face_model == "scrfd_2.5g_kps");
@@ -123,6 +123,9 @@ void test_immediate_flags_and_help() {
     CHECK(parse_ok({"-l"}).list_devices);
     CHECK(parse_ok({"--list-devices"}).list_devices);
     CHECK(parse_ok({"--list-styles"}).list_styles);
+    CHECK(parse_ok({"--list-backdrops"}).list_backdrops);
+    // Like the other listings it skips value validation.
+    CHECK(parse_ok({"--list-backdrops", "--beauty", "9"}).list_backdrops);
 
     // -v is verbose here (not version as in obs-smartcam).
     {
@@ -161,15 +164,15 @@ void test_immediate_flags_and_help() {
     for (const char* needle : {
              "Usage:", "--list-devices", "--device", "--width", "--height", "--fps", "--mirror",
              "--list-styles", "--style ", "--style-size", "--strength", "--background",
-             "--region <face|eyes>", "artstyle (default)", "ghibli", "fetch_ghibli.sh", "region=face|eyes",
-             "e  region face/eyes", "ANIME_CAM_MODELS",
+             "--region <face|eyes>", "artstyle (default)", "illustration", "region=face|eyes",
+             "e  region face/eyes",
              "--bg-width", "--bg-every", "--max-faces", "--detect-gpu", "--test-source",
              "--no-stylize", "--face-model", "--face-size", "--face-conf", "--detect-every",
              "--smoothing", "--jpeg-quality", "--host", "--port", "--loopback", "--no-server",
              "--image", "--out", "--models-dir", "--cpu", "--gpu", "--fp32", "--threads",
              "--max-frames", "--quiet", "--verbose", "--version", "--help",
              "http://127.0.0.1:8788/camera", "http://127.0.0.1:8788/video",
-             "/snapshot.jpg", "/api/control", "Exit status:", "anime-cam-out.jpg", "0.1.0"}) {
+             "/snapshot.jpg", "/api/control", "Exit status:", "anime-cam-out.jpg", acam::app_version()}) {
         if (!contains(help, needle)) {
             std::cerr << "help text is missing: " << needle << "\n";
             CHECK(false);
@@ -375,9 +378,6 @@ void test_ranges() {
     }
     CHECK(contains(parse_err({"--region"}), "Missing value for --region"));
     CHECK(contains(parse_err({"--region", ""}), "Empty value for --region"));
-    // Whether --bg-width was given decides if a full-frame style may use its own default.
-    CHECK(parse_ok({"--bg-width", "640"}).bg_width_set);
-    CHECK(!parse_ok({"--bg-every", "2"}).bg_width_set);
     CHECK(parse_ok({"--bg-width", "256"}).bg_width == 256);
     CHECK(parse_ok({"--bg-width", "1280"}).bg_width == 1280);
     CHECK(contains(parse_err({"--bg-width", "255"}), "Invalid --bg-width"));
@@ -446,6 +446,50 @@ void test_ranges() {
     CHECK(parse_ok({"--max-frames", "0"}).max_frames == 0);
     CHECK(parse_ok({"--max-frames", "2147483647"}).max_frames == std::numeric_limits<int>::max());
     CHECK(contains(parse_err({"--max-frames", "-1"}), "Invalid --max-frames (must be >= 0)"));
+}
+
+// Virtual background and face smoothing flags. The backdrop text itself is
+// parsed by main (it knows the backdrop registry); here only its syntax counts.
+void test_prestage_flags() {
+    {
+        const acam::AppConfig cfg = parse_ok({"--backdrop", "sakura", "--beauty", "0.5", "--beauty-detail", "0",
+                                              "--backdrop-time", "41.5", "--matting-model", "pphumanseg"});
+        CHECK(cfg.backdrop == "sakura" && cfg.beauty == 0.5f && cfg.beauty_detail == 0.0f);
+        CHECK(cfg.backdrop_time == 41.5f && cfg.matting_model == "pphumanseg");
+        // --background is a different setting and keeps its value.
+        CHECK(cfg.background == "stylized");
+    }
+    for (const char* text : {"off", "none", "blur", "blur:2.5", "#00ff00", "#0f0", "green", "./room.jpg",
+                             "/home/u/My Pictures/room.jpeg", "Sunset"}) {
+        CHECK(parse_ok({"--backdrop", text}).backdrop == text);
+    }
+    CHECK(parse_ok({"--matting-model", "matting_large"}).matting_model == "matting_large");
+    CHECK(parse_ok({"--beauty", "1", "--no-stylize"}).beauty == 1.0f);
+    CHECK(contains(parse_err({"--backdrop"}), "Missing value for --backdrop"));
+    CHECK(contains(parse_err({"--backdrop", ""}), "Empty value for --backdrop"));
+    CHECK(contains(parse_err({"--backdrop", "   "}), "Empty value for --backdrop"));
+    for (const char* bad : {"-0.1", "1.01", "nan", "inf"}) {
+        CHECK(contains(parse_err({"--beauty", bad}), "--beauty"));
+        CHECK(contains(parse_err({"--beauty-detail", bad}), "--beauty-detail"));
+    }
+    CHECK(contains(parse_err({"--beauty", "strong"}), "Invalid numeric value for --beauty"));
+    CHECK(contains(parse_err({"--backdrop-time", "-1"}), "Invalid --backdrop-time"));
+    CHECK(contains(parse_err({"--backdrop-time", "1e9"}), "Invalid --backdrop-time"));
+    CHECK(contains(parse_err({"--matting-model", "rvm"}), "Unsupported --matting-model 'rvm'"));
+    CHECK(contains(parse_err({"--matting-model", ""}), "Unsupported --matting-model"));
+    {
+        acam::AppConfig cfg;
+        std::string err;
+        cfg.backdrop = std::string("a\0b", 3);
+        CHECK(!acam::validate_app_config(cfg, err));
+        CHECK(contains(err, "--backdrop"));
+    }
+    const std::string help = capture_help("anime-cam");
+    for (const char* needle : {"--backdrop <what>", "--beauty <0..1>", "--beauty-detail", "--matting-model",
+                               "--backdrop-time", "--list-backdrops", "Not the same as --background",
+                               "b  next backdrop", "&backdrop=", "command line only, never over HTTP"}) {
+        CHECK(contains(help, needle));
+    }
 }
 
 void test_combinations() {
@@ -637,6 +681,7 @@ int main() {
     test_all_flags();
     test_syntax_errors();
     test_ranges();
+    test_prestage_flags();
     test_combinations();
     test_validate_app_config_direct();
     test_format_utils();

@@ -16,7 +16,7 @@ struct EmbeddedModelData {
     size_t bin_size = 0;
 };
 
-// Look up an embedded ncnn model by stem name (e.g., "scrfd_2.5g_kps", "dctnet_anime_h").
+// Look up an embedded ncnn model by stem name (e.g., "scrfd_2.5g_kps", "dctnet_artstyle_h").
 // Returns nullptr when built without ANIMECAM_EMBED_MODELS or if not embedded.
 const EmbeddedModelData* find_embedded_model(std::string_view name);
 

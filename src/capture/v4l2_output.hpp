@@ -28,12 +28,12 @@ public:
     // Opens the node and negotiates YUYV at exactly width x height (width must be even).
     // Fails if the driver substitutes another size or pixel format (v4l2loopback does
     // this when a consumer already pinned a different format on the node).
-    bool open(const std::string& device_path, int width, int height, int fps, std::string& err);
+    [[nodiscard]] bool open(const std::string& device_path, int width, int height, int fps, std::string& err);
     bool is_open() const { return fd_ >= 0; }
 
     // Converts one RGB24 frame to YUYV and write()s it as a single full frame.
     // width/height must equal the opened size.
-    bool write_rgb(const uint8_t* rgb, int width, int height, std::string& err);
+    [[nodiscard]] bool write_rgb(const uint8_t* rgb, int width, int height, std::string& err);
 
     void close();
 

@@ -11,5 +11,6 @@ copyright file.
 | `ncnn-LICENSE.txt` | ncnn and the third-party code inside it |
 | `glslang-LICENSE.txt` | glslang (bundled with ncnn) |
 | `libjpeg-turbo-LICENSE.md`, `libjpeg-turbo-README.ijg` | libjpeg-turbo |
-| `Apache-2.0.txt` | DCT-Net stylizer weights |
+| `Apache-2.0.txt` | DCT-Net stylizer weights, PP-HumanSeg person-mask weights |
+| `longpipe-WEIGHTS_LICENSE.txt` | Longpipe matting weights (`matting_large`) |
 | `animegan2-pytorch-LICENSE.txt` | `face_paint_512_v2` weights |

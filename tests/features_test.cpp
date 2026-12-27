@@ -4,6 +4,7 @@
 #include "features/one_euro.hpp"
 #include "features/parallel_for.hpp"
 #include "features/style_registry.hpp"
+#include "test_helpers.hpp"
 #include "test_macros.hpp"
 
 #include <algorithm>
@@ -21,12 +22,10 @@ using namespace acam;
 
 namespace {
 
-constexpr float kNaN = std::numeric_limits<float>::quiet_NaN();
-constexpr float kInf = std::numeric_limits<float>::infinity();
+using test_helpers::kInf;
+using test_helpers::kNaN;
 
-bool near(double a, double b, double tol) {
-    return std::fabs(a - b) <= tol;
-}
+using test_helpers::near;
 
 bool affine_near(const Affine& m, const double ref[6], double tol) {
     return near(m.a, ref[0], tol) && near(m.b, ref[1], tol) && near(m.tx, ref[2], tol) &&
@@ -48,7 +47,7 @@ struct Lcg {
 
 // ---------------------------------------------------------------- registry ----
 
-// Sizes fed to a full-frame network: both sides on the model's multiple, or
+// Sizes fed to a background network: both sides on the model's multiple, or
 // ncnn silently returns garbage.
 void test_model_input_size() {
     int w = -1;
@@ -99,7 +98,7 @@ void test_model_input_size() {
 
 void test_style_registry() {
     const auto styles = all_styles();
-    CHECK(styles.size() == 9);
+    CHECK(styles.size() == 6);
 
     std::set<std::string> names;
     for (const StyleInfo& s : styles) {
@@ -108,47 +107,35 @@ void test_style_registry() {
         CHECK(!s.description.empty());
         CHECK(!s.licence.empty());
         CHECK(names.insert(std::string(s.name)).second);
-        if (s.full_frame()) {
-            // One network for the whole picture: no head model, no face crop.
-            CHECK(s.head_model.empty());
-            CHECK(s.has_background_model());
-            CHECK(s.crop_size == 0);
-        } else {
-            CHECK(!s.head_model.empty());
-            CHECK(s.crop_size >= 128 && s.crop_size % 4 == 0);
-            CHECK(s.crop_scale > 0.0f);
-            CHECK(s.bg_size_multiple == 4 && s.default_bg_width == 0);
-        }
-        CHECK(s.external == !s.install_script.empty());
-        CHECK(s.bg_size_multiple >= 1 && s.bg_size_multiple <= 32);
+        CHECK(!s.head_model.empty());
+        CHECK(s.crop_size >= 128 && s.crop_size % kStyleSizeMultiple == 0);
+        CHECK(s.crop_scale > 0.0f);
         CHECK(find_style(s.name) == &s);
         for (const char ch : s.name) {
             CHECK((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9'));
         }
     }
-    for (const char* expected : {"anime", "3d", "handdrawn", "sketch", "artstyle", "design", "illustration", "paint",
-                                 "ghibli"}) {
+    for (const char* expected : {"3d", "handdrawn", "sketch", "artstyle", "illustration", "paint"}) {
         CHECK(find_style(expected) != nullptr);
     }
 
     CHECK(default_style().name == "artstyle");
     CHECK(&default_style() == find_style("artstyle"));
-    CHECK(!default_style().external && !default_style().full_frame());
     CHECK(find_style("") == nullptr);
-    CHECK(find_style("Anime") == nullptr);
-    CHECK(find_style("sd-design") == nullptr);
+    CHECK(find_style("Artstyle") == nullptr);
+    CHECK(find_style("sd-illustration") == nullptr);
     CHECK(find_style("soft") == nullptr);
 
-    const StyleInfo& anime = *find_style("anime");
-    CHECK(anime.head_model == "dctnet_anime_h");
-    CHECK(anime.bg_model == "dctnet_anime_bg");
-    CHECK(anime.crop == StyleInfo::Crop::DctNet288);
-    CHECK(anime.crop_size == 288);
-    CHECK(anime.crop_scale == 0.75f);
-    CHECK(anime.color == StyleColor::Bgr);
-    CHECK(anime.range == StyleRange::Byte);
-    CHECK(anime.mask == StyleInfo::Mask::DctNetAlpha);
-    CHECK(anime.has_background_model());
+    const StyleInfo& handdrawn = *find_style("handdrawn");
+    CHECK(handdrawn.head_model == "dctnet_handdrawn_h");
+    CHECK(handdrawn.bg_model == "dctnet_handdrawn_bg");
+    CHECK(handdrawn.crop == StyleInfo::Crop::DctNet288);
+    CHECK(handdrawn.crop_size == 288);
+    CHECK(handdrawn.crop_scale == 0.75f);
+    CHECK(handdrawn.color == StyleColor::Bgr);
+    CHECK(handdrawn.range == StyleRange::Byte);
+    CHECK(handdrawn.mask == StyleInfo::Mask::DctNetAlpha);
+    CHECK(handdrawn.has_background_model());
 
     // Styles whose official background model is the head model itself.
     for (const char* shared : {"3d", "sketch", "artstyle", "illustration"}) {
@@ -156,9 +143,6 @@ void test_style_registry() {
         CHECK(s != nullptr);
         CHECK(s->bg_model == s->head_model);
     }
-    CHECK(find_style("handdrawn")->bg_model == "dctnet_handdrawn_bg");
-    CHECK(find_style("design")->head_model == "dctnet_design_h");
-    CHECK(find_style("design")->bg_model == "dctnet_design_bg");
     CHECK(find_style("illustration")->head_model == "dctnet_illustration_h");
 
     const StyleInfo& paint = *find_style("paint");
@@ -171,23 +155,6 @@ void test_style_registry() {
     CHECK(paint.color == StyleColor::Rgb);
     CHECK(paint.range == StyleRange::SignedUnit);
     CHECK(paint.mask == StyleInfo::Mask::Ellipse);
-
-    // The optional full-frame style: external weights, RGB [-1, 1], sizes in
-    // multiples of 8, its own default processing width.
-    const StyleInfo& ghibli = *find_style("ghibli");
-    CHECK(ghibli.kind == StyleInfo::Kind::FullFrame && ghibli.full_frame());
-    CHECK(ghibli.bg_model == "agv3_ghibli_c1");
-    CHECK(ghibli.color == StyleColor::Rgb);
-    CHECK(ghibli.range == StyleRange::SignedUnit);
-    CHECK(ghibli.bg_size_multiple == 8);
-    CHECK(ghibli.default_bg_width == 512);
-    CHECK(ghibli.external);
-    CHECK(ghibli.install_script == "tools/convert/fetch_ghibli.sh");
-    CHECK(ghibli.licence.find("non-commercial") != std::string_view::npos);
-    for (const StyleInfo& s : styles) {
-        CHECK(s.external == (s.name == "ghibli"));
-        CHECK(s.full_frame() == (s.name == "ghibli"));
-    }
 
     CHECK(is_valid_region("face"));
     CHECK(is_valid_region("eyes"));
@@ -203,20 +170,16 @@ void test_style_registry() {
     CHECK(kDefaultBackground == "stylized");
 
     const std::string csv = style_names_csv();
-    CHECK(csv.rfind("anime, 3d, ", 0) == 0);
-    CHECK(csv.find("paint") != std::string::npos);
-    CHECK(csv.find("ghibli") != std::string::npos);
+    CHECK(csv == "3d, handdrawn, sketch, artstyle, illustration, paint");
 
     const std::string json = styles_json_array();
     CHECK(json.front() == '[' && json.back() == ']');
-    CHECK(json.find("{\"name\":\"anime\",\"label\":\"Anime\",") == 1);
+    CHECK(json.find("{\"name\":\"3d\",\"label\":\"3D\",") == 1);
     for (const StyleInfo& s : styles) {
         CHECK(json.find("\"name\":\"" + std::string(s.name) + "\"") != std::string::npos);
     }
     CHECK(json.find("\"name\":\"paint\"") < json.find("\"background\":false"));
-    CHECK(json.find("\"kind\":\"face\",\"external\":false}") != std::string::npos);
-    CHECK(json.find("\"name\":\"ghibli\"") < json.find("\"kind\":\"frame\",\"external\":true}"));
-    CHECK(json.find("\"kind\":\"frame\"") == json.rfind("\"kind\":\"frame\""));
+    CHECK(json.find("\"kind\"") == std::string::npos && json.find("\"external\"") == std::string::npos);
     size_t objects = 0;
     int depth = 0;
     for (const char ch : json) {

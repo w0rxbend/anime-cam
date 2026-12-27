@@ -1,5 +1,7 @@
 #include "capture/v4l2_camera.hpp"
 
+#include "capture/capture_internal.hpp"
+
 #include <algorithm>
 #include <cctype>
 #include <cerrno>
@@ -10,6 +12,7 @@
 #include <limits>
 #include <linux/videodev2.h>
 #include <new>
+#include <optional>
 #include <poll.h>
 #include <string_view>
 #include <sys/ioctl.h>
@@ -23,23 +26,13 @@ namespace acam {
 
 namespace {
 
-constexpr int kMaxImageDim = 8192;
+using namespace capture_detail;
+
+constexpr uint32_t kRequestedV4L2Buffers = 4;
+constexpr uint32_t kMinV4L2Buffers = 2;
 constexpr uint32_t kMaxV4L2Buffers = 32;
 constexpr uint32_t kMaxV4L2Formats = 256;
-constexpr int kMinFps = 1;
-constexpr int kMaxFps = 1000;
-
-struct FdGuard {
-    int fd = -1;
-    explicit FdGuard(int f) : fd(f) {}
-    ~FdGuard() {
-        if (fd >= 0) {
-            ::close(fd);
-        }
-    }
-    FdGuard(const FdGuard&) = delete;
-    FdGuard& operator=(const FdGuard&) = delete;
-};
+constexpr int kDefaultFps = 30; // matches the fps_ member initialiser
 
 struct TjDecompressGuard {
     tjhandle handle = nullptr;
@@ -54,25 +47,23 @@ struct TjDecompressGuard {
 };
 
 bool contains_icase(std::string_view haystack, std::string_view needle) {
-    if (needle.empty() || haystack.size() < needle.size()) return false;
-    for (size_t i = 0; i + needle.size() <= haystack.size(); ++i) {
-        bool match = true;
-        for (size_t j = 0; j < needle.size(); ++j) {
-            if (std::tolower(static_cast<unsigned char>(haystack[i + j])) !=
-                std::tolower(static_cast<unsigned char>(needle[j]))) {
-                match = false;
-                break;
-            }
-        }
-        if (match) return true;
-    }
-    return false;
+    if (needle.empty()) return false;
+    const auto same_letter = [](char a, char b) {
+        return std::tolower(static_cast<unsigned char>(a)) == std::tolower(static_cast<unsigned char>(b));
+    };
+    return std::search(haystack.begin(), haystack.end(), needle.begin(), needle.end(), same_letter) !=
+           haystack.end();
+}
+
+// Text of the last error or warning of a TurboJPEG handle.
+std::string tj_error_text(tjhandle handle) {
+    const char* raw = tjGetErrorStr2(handle);
+    return raw ? raw : "unknown TurboJPEG error";
 }
 
 bool is_tj_eoi_padding_warning(tjhandle handle, std::string& msg_out) {
     const int code = tjGetErrorCode(handle);
-    const char* raw = tjGetErrorStr2(handle);
-    msg_out = raw ? raw : "unknown TurboJPEG error";
+    msg_out = tj_error_text(handle);
     // Decode-stage: allowlist ONLY trailing UVC padding immediately before EOI (0xd9);
     // fail closed on restart markers (0xd0..0xd7) or any other warning.
     return code == TJERR_WARNING &&
@@ -111,9 +102,7 @@ bool is_valid_v4l2_buffer(const v4l2_buffer& buf, size_t mapped_len, std::string
 }
 
 bool has_v4l2_streaming_capture_caps(const v4l2_capability& cap) {
-    const uint32_t caps = (cap.capabilities & V4L2_CAP_DEVICE_CAPS)
-                              ? cap.device_caps
-                              : cap.capabilities;
+    const uint32_t caps = v4l2_node_caps(cap);
     return (caps & V4L2_CAP_VIDEO_CAPTURE) != 0 &&
            (caps & V4L2_CAP_STREAMING) != 0;
 }
@@ -144,8 +133,7 @@ bool decode_mjpeg_into_scratch(void* tj_handle, const uint8_t* src, size_t len,
     int jw = 0, jh = 0, subsamp = 0, colorspace = 0;
     if (tjDecompressHeader3(active_tj, src, static_cast<unsigned long>(len),
                             &jw, &jh, &subsamp, &colorspace) != 0) {
-        const char* raw = tjGetErrorStr2(active_tj);
-        err = std::string("JPEG header error: ") + (raw ? raw : "unknown TurboJPEG error");
+        err = "JPEG header error: " + tj_error_text(active_tj);
         return false;
     }
     if (jw <= 0 || jh <= 0 || jw > kMaxImageDim || jh > kMaxImageDim) {
@@ -197,25 +185,6 @@ bool decode_mjpeg_into_scratch(void* tj_handle, const uint8_t* src, size_t len,
     return true;
 }
 
-int xioctl(int fd, unsigned long req, void* arg) {
-    int r;
-    do {
-        r = ::ioctl(fd, req, arg);
-    } while (r == -1 && errno == EINTR);
-    return r;
-}
-
-std::string fourcc_to_string(uint32_t fmt) {
-    char s[5] = {
-        static_cast<char>(fmt & 0xFF),
-        static_cast<char>((fmt >> 8) & 0xFF),
-        static_cast<char>((fmt >> 16) & 0xFF),
-        static_cast<char>((fmt >> 24) & 0xFF),
-        '\0',
-    };
-    return std::string(s);
-}
-
 template <size_t N>
 std::string bounded_v4l2_string(const uint8_t (&arr)[N]) {
     const char* p = reinterpret_cast<const char*>(arr);
@@ -228,10 +197,6 @@ inline bool is_disconnect_errno(int e) {
 
 inline uint8_t clamp_u8(int v) {
     return static_cast<uint8_t>(v < 0 ? 0 : (v > 255 ? 255 : v));
-}
-
-std::string format_errno(int err_no) {
-    return std::generic_category().message(err_no);
 }
 
 bool parse_video_device_number(std::string_view name, uint64_t& out_num) {
@@ -258,12 +223,51 @@ bool parse_video_device_number(std::string_view name, uint64_t& out_num) {
 
 } // namespace
 
+namespace capture_detail {
+
+uint32_t v4l2_node_caps(const v4l2_capability& cap) {
+    return (cap.capabilities & V4L2_CAP_DEVICE_CAPS) ? cap.device_caps : cap.capabilities;
+}
+
+int open_v4l2_char_device(const std::string& device_path, v4l2_capability& cap, std::string& err) {
+    const int raw_fd = ::open(device_path.c_str(), O_RDWR | O_NONBLOCK | O_CLOEXEC | O_NOCTTY);
+    if (raw_fd < 0) {
+        const int err_no = errno;
+        err = "Cannot open " + device_path + ": " + format_errno(err_no);
+        return -1;
+    }
+    FdGuard fd(raw_fd);
+
+    struct stat st{};
+    if (::fstat(fd.fd, &st) != 0) {
+        const int err_no = errno;
+        err = "fstat failed on " + device_path + ": " + format_errno(err_no);
+        return -1;
+    }
+    if (!S_ISCHR(st.st_mode)) {
+        err = "Device is not a character device: " + device_path;
+        return -1;
+    }
+    if (xioctl(fd.fd, VIDIOC_QUERYCAP, &cap) != 0) {
+        const int err_no = errno;
+        err = "VIDIOC_QUERYCAP failed on " + device_path + ": " + format_errno(err_no);
+        return -1;
+    }
+    fd.fd = -1; // success: the caller owns the descriptor
+    return raw_fd;
+}
+
+} // namespace capture_detail
+
 bool is_v4l2_loopback_driver(std::string_view driver) {
     // v4l2loopback reports cap.driver == "v4l2 loopback" (older/forked builds: "v4l2loopback").
     return contains_icase(driver, "v4l2 loopback") || contains_icase(driver, "v4l2loopback");
 }
 
-std::vector<VideoDeviceInfo> list_video_devices() {
+namespace {
+
+// Paths of all /dev/videoN nodes, ordered by N.
+std::vector<std::string> sorted_video_node_paths() {
     struct VideoNode {
         uint64_t dev_num = 0;
         std::string path;
@@ -286,46 +290,66 @@ std::vector<VideoDeviceInfo> list_video_devices() {
         return a.path < b.path;
     });
 
+    std::vector<std::string> paths;
+    paths.reserve(nodes.size());
+    for (auto& node : nodes) {
+        paths.push_back(std::move(node.path));
+    }
+    return paths;
+}
+
+// Describes `dev_path` when it is a streaming V4L2 capture device with at least one pixel
+// format; nullopt for anything else (unopenable, not a char device, metadata-only node, ...).
+// `index` is left for the caller to assign.
+std::optional<VideoDeviceInfo> probe_capture_device(const std::string& dev_path) {
+    int raw_fd = ::open(dev_path.c_str(), O_RDWR | O_NONBLOCK | O_CLOEXEC | O_NOCTTY);
+    if (raw_fd < 0) {
+        raw_fd = ::open(dev_path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOCTTY);
+        if (raw_fd < 0) return std::nullopt;
+    }
+    const FdGuard fd(raw_fd);
+
+    struct stat st{};
+    if (::fstat(fd.fd, &st) != 0 || !S_ISCHR(st.st_mode)) {
+        return std::nullopt;
+    }
+
+    v4l2_capability cap{};
+    if (xioctl(fd.fd, VIDIOC_QUERYCAP, &cap) != 0 || !has_v4l2_streaming_capture_caps(cap)) {
+        return std::nullopt;
+    }
+
+    VideoDeviceInfo info;
+    info.path = dev_path;
+    info.name = bounded_v4l2_string(cap.card);
+    info.driver = bounded_v4l2_string(cap.driver);
+    info.bus_info = bounded_v4l2_string(cap.bus_info);
+    info.is_loopback = is_v4l2_loopback_driver(info.driver);
+
+    for (uint32_t idx = 0; idx < kMaxV4L2Formats; ++idx) {
+        v4l2_fmtdesc fmtdesc{};
+        fmtdesc.index = idx;
+        fmtdesc.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+        if (xioctl(fd.fd, VIDIOC_ENUM_FMT, &fmtdesc) != 0) {
+            break;
+        }
+        info.formats.push_back(fourcc_to_string(fmtdesc.pixelformat));
+    }
+    if (info.formats.empty()) {
+        return std::nullopt;
+    }
+    return info;
+}
+
+} // namespace
+
+std::vector<VideoDeviceInfo> list_video_devices() {
     std::vector<VideoDeviceInfo> result;
-    for (const auto& node : nodes) {
-        const std::string& dev_path = node.path;
-        int raw_fd = ::open(dev_path.c_str(), O_RDWR | O_NONBLOCK | O_CLOEXEC | O_NOCTTY);
-        if (raw_fd < 0) {
-            raw_fd = ::open(dev_path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOCTTY);
-            if (raw_fd < 0) continue;
-        }
-        FdGuard fd(raw_fd);
-
-        struct stat st{};
-        if (::fstat(fd.fd, &st) != 0 || !S_ISCHR(st.st_mode)) {
-            continue;
-        }
-
-        v4l2_capability cap{};
-        if (xioctl(fd.fd, VIDIOC_QUERYCAP, &cap) == 0 &&
-            has_v4l2_streaming_capture_caps(cap)) {
-            VideoDeviceInfo info;
-            info.index = static_cast<int>(result.size());
-            info.path = dev_path;
-            info.name = bounded_v4l2_string(cap.card);
-            info.driver = bounded_v4l2_string(cap.driver);
-            info.bus_info = bounded_v4l2_string(cap.bus_info);
-            info.is_loopback = is_v4l2_loopback_driver(info.driver);
-
-            for (uint32_t idx = 0; idx < kMaxV4L2Formats; ++idx) {
-                v4l2_fmtdesc fmtdesc{};
-                fmtdesc.index = idx;
-                fmtdesc.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
-                if (xioctl(fd.fd, VIDIOC_ENUM_FMT, &fmtdesc) != 0) {
-                    break;
-                }
-                info.formats.push_back(fourcc_to_string(fmtdesc.pixelformat));
-            }
-
-            if (!info.formats.empty()) {
-                result.push_back(std::move(info));
-            }
-        }
+    for (const std::string& dev_path : sorted_video_node_paths()) {
+        std::optional<VideoDeviceInfo> info = probe_capture_device(dev_path);
+        if (!info) continue;
+        info->index = static_cast<int>(result.size());
+        result.push_back(std::move(*info));
     }
     return result;
 }
@@ -473,7 +497,7 @@ void V4L2Camera::negotiate_fps(int req_fps) {
 
 bool V4L2Camera::map_capture_buffers(std::string& err) {
     v4l2_requestbuffers req{};
-    req.count = 4;
+    req.count = kRequestedV4L2Buffers;
     req.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
     req.memory = V4L2_MEMORY_MMAP;
     if (xioctl(fd_, VIDIOC_REQBUFS, &req) != 0) {
@@ -481,9 +505,10 @@ bool V4L2Camera::map_capture_buffers(std::string& err) {
         err = "VIDIOC_REQBUFS failed: " + format_errno(err_no);
         return false;
     }
-    if (req.count < 2 || req.count > kMaxV4L2Buffers) {
+    if (req.count < kMinV4L2Buffers || req.count > kMaxV4L2Buffers) {
         err = "VIDIOC_REQBUFS allocated invalid buffer count (" + std::to_string(req.count) +
-              ", expected 2.." + std::to_string(kMaxV4L2Buffers) + ")";
+              ", expected " + std::to_string(kMinV4L2Buffers) + ".." +
+              std::to_string(kMaxV4L2Buffers) + ")";
         return false;
     }
 
@@ -530,39 +555,11 @@ bool V4L2Camera::open(const std::string& device_path, int req_width, int req_hei
         return false;
     }
 
-    struct OpenCleanupGuard {
-        V4L2Camera* cam = nullptr;
-        bool committed = false;
-        ~OpenCleanupGuard() {
-            if (cam && !committed) {
-                cam->close();
-            }
-        }
-    };
-    OpenCleanupGuard cleanup{this, false};
-
-    fd_ = ::open(device_path.c_str(), O_RDWR | O_NONBLOCK | O_CLOEXEC | O_NOCTTY);
-    if (fd_ < 0) {
-        const int err_no = errno;
-        err = "Cannot open " + device_path + ": " + format_errno(err_no);
-        return false;
-    }
-
-    struct stat st{};
-    if (::fstat(fd_, &st) != 0) {
-        const int err_no = errno;
-        err = "fstat failed on " + device_path + ": " + format_errno(err_no);
-        return false;
-    }
-    if (!S_ISCHR(st.st_mode)) {
-        err = "Device is not a character device: " + device_path;
-        return false;
-    }
+    CloseUnlessCommitted<V4L2Camera> cleanup(*this);
 
     v4l2_capability cap{};
-    if (xioctl(fd_, VIDIOC_QUERYCAP, &cap) != 0) {
-        const int err_no = errno;
-        err = "VIDIOC_QUERYCAP failed on " + device_path + ": " + format_errno(err_no);
+    fd_ = open_v4l2_char_device(device_path, cap, err);
+    if (fd_ < 0) {
         return false;
     }
     if (!has_v4l2_streaming_capture_caps(cap)) {
@@ -602,7 +599,7 @@ bool V4L2Camera::open(const std::string& device_path, int req_width, int req_hei
         }
     }
 
-    cleanup.committed = true;
+    cleanup.commit();
     return true;
 }
 
@@ -613,7 +610,8 @@ void V4L2Camera::close() {
     }
     if (fd_ >= 0 && streaming_) {
         v4l2_buf_type type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
-        xioctl(fd_, VIDIOC_STREAMOFF, &type);
+        // Best effort: the descriptor is closed below either way.
+        (void)xioctl(fd_, VIDIOC_STREAMOFF, &type);
         streaming_ = false;
     }
     for (auto& b : buffers_) {
@@ -628,7 +626,7 @@ void V4L2Camera::close() {
     }
     width_ = 0;
     height_ = 0;
-    fps_ = 30;
+    fps_ = kDefaultFps;
     pixfmt_ = 0;
     pixfmt_str_.clear();
     bytesperline_ = 0;
@@ -705,6 +703,14 @@ bool V4L2Camera::drain_latest_buffer(v4l2_buffer& out_latest, std::string& err) 
     RequeueGuard latest_guard(this);
     std::string last_bad_reason;
     const size_t max_drain = buffers_.size();
+    // A failed requeue loses a buffer for good, so the stream is treated as gone.
+    const auto requeue_while_draining = [&](uint32_t index) {
+        int q_err = 0;
+        if (requeue_buffer(index, &q_err)) return true;
+        disconnected_ = true;
+        err = "VIDIOC_QBUF failed while draining: " + format_errno(q_err);
+        return false;
+    };
     for (size_t drained = 0; drained < max_drain; ++drained) {
         v4l2_buffer buf{};
         buf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
@@ -731,26 +737,13 @@ bool V4L2Camera::drain_latest_buffer(v4l2_buffer& out_latest, std::string& err) 
         // Validate newly dequeued buffer BEFORE requeuing `latest` so a bad newer buffer
         // cannot discard an already-valid `latest` frame.
         if (!is_valid_v4l2_buffer(buf, buffers_[buf.index].length, last_bad_reason)) {
-            int q_err = 0;
-            if (!requeue_buffer(buf.index, &q_err)) {
-                disconnected_ = true;
-                err = "VIDIOC_QBUF failed while draining: " + format_errno(q_err);
-                return false;
-            }
+            if (!requeue_while_draining(buf.index)) return false;
             continue;
         }
-        if (latest_guard.armed) {
-            int q_err = 0;
-            const uint32_t prev_index = latest.index;
-            latest_guard.hold(buf.index);
-            if (!requeue_buffer(prev_index, &q_err)) {
-                disconnected_ = true;
-                err = "VIDIOC_QBUF failed while draining: " + format_errno(q_err);
-                return false;
-            }
-        } else {
-            latest_guard.hold(buf.index);
-        }
+        const bool had_latest = latest_guard.armed;
+        const uint32_t prev_index = latest.index;
+        latest_guard.hold(buf.index);
+        if (had_latest && !requeue_while_draining(prev_index)) return false;
         latest = buf;
     }
 

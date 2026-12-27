@@ -41,6 +41,9 @@ public:
     static constexpr int64_t kFastBackoffMaxMs = 250;
     static constexpr int64_t kReopenBackoffStepMs = 250;
     static constexpr int64_t kReopenBackoffMaxMs = 1000;
+    // Reopen backoff grows linearly for this many attempts, then stays at the maximum.
+    static constexpr int kReopenBackoffMaxSteps =
+        static_cast<int>(kReopenBackoffMaxMs / kReopenBackoffStepMs);
 
     void record_success() {
         consecutive_errors_ = 0;
@@ -100,7 +103,8 @@ public:
             return ReopenDecision{ReopenAction::FatalExit, 0};
         }
 
-        const int64_t step = static_cast<int64_t>(std::min(reopen_attempts_ + 1, 4));
+        const int64_t step =
+            static_cast<int64_t>(std::min(reopen_attempts_ + 1, kReopenBackoffMaxSteps));
         const int64_t backoff_ms = std::min<int64_t>(kReopenBackoffMaxMs, kReopenBackoffStepMs * step);
         return ReopenDecision{ReopenAction::Reopen, backoff_ms};
     }

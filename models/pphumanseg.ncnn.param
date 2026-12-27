@@ -1,0 +1,188 @@
+7767517
+186 228
+Input                    in0                      0 1 in0
+Convolution              convrelu_0               1 1 in0 1 0=64 1=3 11=3 12=1 13=2 2=1 3=2 4=-233 5=1 6=1728 9=1
+Convolution              convrelu_1               1 1 1 2 0=64 1=3 11=3 12=1 13=2 2=1 3=2 4=-233 5=1 6=36864 9=1
+Split                    splitncnn_0              1 2 2 3 4
+Convolution              convrelu_2               1 1 4 5 0=32 1=1 11=1 12=1 13=1 2=1 3=1 4=-233 5=1 6=2048 9=1
+Convolution              convrelu_3               1 1 5 6 0=32 1=3 11=3 12=1 13=1 2=1 3=1 4=-233 5=1 6=9216 9=1
+Convolution              conv_79                  1 1 6 7 0=128 1=1 11=1 12=1 13=1 2=1 3=1 4=-233 5=1 6=4096
+Convolution              conv_80                  1 1 3 8 0=128 1=1 11=1 12=1 13=1 2=1 3=1 4=-233 5=1 6=8192
+BinaryOp                 add_0                    2 1 7 8 9 0=0
+ReLU                     relu_18                  1 1 9 10
+Split                    splitncnn_1              1 2 10 11 12
+Convolution              convrelu_4               1 1 12 13 0=16 1=3 11=3 12=1 13=1 2=1 3=1 4=-233 5=1 6=18432 9=1
+Split                    splitncnn_2              1 2 13 14 15
+Convolution              convrelu_5               1 1 11 16 0=32 1=3 11=3 12=1 13=2 2=1 3=2 4=-233 5=1 6=36864 9=1
+Split                    splitncnn_3              1 2 16 17 18
+Convolution              convrelu_6               1 1 15 19 0=16 1=3 11=3 12=1 13=1 2=1 3=1 4=-233 5=1 6=2304 9=1
+Convolution              conv_84                  1 1 19 20 0=16 1=3 11=3 12=1 13=1 2=1 3=1 4=-233 5=1 6=2304
+BinaryOp                 add_1                    2 1 20 14 21 0=0
+ReLU                     relu_22                  1 1 21 22
+Split                    splitncnn_4              1 2 22 23 24
+Convolution              convrelu_7               1 1 24 25 0=16 1=3 11=3 12=1 13=1 2=1 3=1 4=-233 5=1 6=2304 9=1
+Convolution              conv_86                  1 1 25 26 0=16 1=3 11=3 12=1 13=1 2=1 3=1 4=-233 5=1 6=2304
+BinaryOp                 add_2                    2 1 26 23 27 0=0
+ReLU                     relu_24                  1 1 27 28
+Split                    splitncnn_5              1 2 28 29 30
+Convolution              convrelu_8               1 1 18 31 0=32 1=3 11=3 12=1 13=1 2=1 3=1 4=-233 5=1 6=9216 9=1
+Convolution              conv_88                  1 1 31 32 0=32 1=3 11=3 12=1 13=1 2=1 3=1 4=-233 5=1 6=9216
+BinaryOp                 add_3                    2 1 32 17 33 0=0
+ReLU                     relu_26                  1 1 33 34
+Split                    splitncnn_6              1 2 34 35 36
+Convolution              convrelu_9               1 1 36 37 0=32 1=3 11=3 12=1 13=1 2=1 3=1 4=-233 5=1 6=9216 9=1
+Convolution              conv_90                  1 1 37 38 0=32 1=3 11=3 12=1 13=1 2=1 3=1 4=-233 5=1 6=9216
+BinaryOp                 add_4                    2 1 38 35 39 0=0
+ReLU                     relu_28                  1 1 39 40
+Split                    splitncnn_7              1 2 40 41 42
+Convolution              conv_91                  1 1 42 43 0=16 1=1 11=1 12=1 13=1 2=1 3=1 4=-233 5=1 6=512
+Interp                   interpolate_0            1 1 43 44 0=2 3=48 4=48 6=0
+BinaryOp                 add_5                    2 1 29 44 45 0=0
+ReLU                     relu_29                  1 1 45 46
+Split                    splitncnn_8              1 2 46 47 48
+Convolution              conv_92                  1 1 30 49 0=32 1=3 11=3 12=1 13=2 2=1 3=2 4=-233 5=1 6=4608
+BinaryOp                 add_6                    2 1 41 49 50 0=0
+ReLU                     relu_30                  1 1 50 51
+Split                    splitncnn_9              1 3 51 52 53 54
+Convolution              convrelu_10              1 1 54 55 0=64 1=3 11=3 12=1 13=2 2=1 3=2 4=-233 5=1 6=18432 9=1
+Split                    splitncnn_10             1 2 55 56 57
+Convolution              convrelu_11              1 1 48 58 0=16 1=3 11=3 12=1 13=1 2=1 3=1 4=-233 5=1 6=2304 9=1
+Convolution              conv_95                  1 1 58 59 0=16 1=3 11=3 12=1 13=1 2=1 3=1 4=-233 5=1 6=2304
+BinaryOp                 add_7                    2 1 59 47 60 0=0
+ReLU                     relu_33                  1 1 60 61
+Split                    splitncnn_11             1 2 61 62 63
+Convolution              convrelu_12              1 1 63 64 0=16 1=3 11=3 12=1 13=1 2=1 3=1 4=-233 5=1 6=2304 9=1
+Convolution              conv_97                  1 1 64 65 0=16 1=3 11=3 12=1 13=1 2=1 3=1 4=-233 5=1 6=2304
+BinaryOp                 add_8                    2 1 65 62 66 0=0
+ReLU                     relu_35                  1 1 66 67
+Split                    splitncnn_12             1 3 67 68 69 70
+Convolution              convrelu_13              1 1 53 71 0=32 1=3 11=3 12=1 13=1 2=1 3=1 4=-233 5=1 6=9216 9=1
+Convolution              conv_99                  1 1 71 72 0=32 1=3 11=3 12=1 13=1 2=1 3=1 4=-233 5=1 6=9216
+BinaryOp                 add_9                    2 1 72 52 73 0=0
+ReLU                     relu_37                  1 1 73 74
+Split                    splitncnn_13             1 2 74 75 76
+Convolution              convrelu_14              1 1 76 77 0=32 1=3 11=3 12=1 13=1 2=1 3=1 4=-233 5=1 6=9216 9=1
+Convolution              conv_101                 1 1 77 78 0=32 1=3 11=3 12=1 13=1 2=1 3=1 4=-233 5=1 6=9216
+BinaryOp                 add_10                   2 1 78 75 79 0=0
+ReLU                     relu_39                  1 1 79 80
+Split                    splitncnn_14             1 3 80 81 82 83
+Convolution              convrelu_15              1 1 57 84 0=64 1=3 11=3 12=1 13=1 2=1 3=1 4=-233 5=1 6=36864 9=1
+Convolution              conv_103                 1 1 84 85 0=64 1=3 11=3 12=1 13=1 2=1 3=1 4=-233 5=1 6=36864
+BinaryOp                 add_11                   2 1 85 56 86 0=0
+ReLU                     relu_41                  1 1 86 87
+Split                    splitncnn_15             1 2 87 88 89
+Convolution              convrelu_16              1 1 89 90 0=64 1=3 11=3 12=1 13=1 2=1 3=1 4=-233 5=1 6=36864 9=1
+Convolution              conv_105                 1 1 90 91 0=64 1=3 11=3 12=1 13=1 2=1 3=1 4=-233 5=1 6=36864
+BinaryOp                 add_12                   2 1 91 88 92 0=0
+ReLU                     relu_43                  1 1 92 93
+Split                    splitncnn_16             1 3 93 94 95 96
+Convolution              conv_106                 1 1 83 97 0=16 1=1 11=1 12=1 13=1 2=1 3=1 4=-233 5=1 6=512
+Interp                   interpolate_1            1 1 97 98 0=2 3=48 4=48 6=0
+Convolution              conv_107                 1 1 96 99 0=16 1=1 11=1 12=1 13=1 2=1 3=1 4=-233 5=1 6=1024
+Interp                   interpolate_2            1 1 99 100 0=2 3=48 4=48 6=0
+BinaryOp                 add_13                   2 1 68 98 101 0=0
+BinaryOp                 add_14                   2 1 101 100 102 0=0
+ReLU                     relu_44                  1 1 102 103
+Split                    splitncnn_17             1 2 103 104 105
+Convolution              conv_108                 1 1 70 106 0=32 1=3 11=3 12=1 13=2 2=1 3=2 4=-233 5=1 6=4608
+Convolution              conv_109                 1 1 95 107 0=32 1=1 11=1 12=1 13=1 2=1 3=1 4=-233 5=1 6=2048
+Interp                   interpolate_3            1 1 107 108 0=2 3=24 4=24 6=0
+BinaryOp                 add_15                   2 1 81 106 109 0=0
+BinaryOp                 add_16                   2 1 109 108 110 0=0
+ReLU                     relu_45                  1 1 110 111
+Split                    splitncnn_18             1 2 111 112 113
+Convolution              convrelu_17              1 1 69 114 0=16 1=3 11=3 12=1 13=2 2=1 3=2 4=-233 5=1 6=2304 9=1
+Convolution              conv_111                 1 1 114 115 0=64 1=3 11=3 12=1 13=2 2=1 3=2 4=-233 5=1 6=9216
+Convolution              conv_112                 1 1 82 116 0=64 1=3 11=3 12=1 13=2 2=1 3=2 4=-233 5=1 6=18432
+BinaryOp                 add_17                   2 1 94 115 117 0=0
+BinaryOp                 add_18                   2 1 117 116 118 0=0
+ReLU                     relu_47                  1 1 118 119
+Split                    splitncnn_19             1 3 119 120 121 122
+Convolution              convrelu_18              1 1 122 123 0=128 1=3 11=3 12=1 13=2 2=1 3=2 4=-233 5=1 6=73728 9=1
+Split                    splitncnn_20             1 2 123 124 125
+Convolution              convrelu_19              1 1 105 126 0=16 1=3 11=3 12=1 13=1 2=1 3=1 4=-233 5=1 6=2304 9=1
+Convolution              conv_115                 1 1 126 127 0=16 1=3 11=3 12=1 13=1 2=1 3=1 4=-233 5=1 6=2304
+BinaryOp                 add_19                   2 1 127 104 128 0=0
+ReLU                     relu_50                  1 1 128 129
+Split                    splitncnn_21             1 2 129 130 131
+Convolution              convrelu_20              1 1 131 132 0=16 1=3 11=3 12=1 13=1 2=1 3=1 4=-233 5=1 6=2304 9=1
+Convolution              conv_117                 1 1 132 133 0=16 1=3 11=3 12=1 13=1 2=1 3=1 4=-233 5=1 6=2304
+BinaryOp                 add_20                   2 1 133 130 134 0=0
+ReLU                     relu_52                  1 1 134 135
+Split                    splitncnn_22             1 4 135 136 137 138 139
+Convolution              convrelu_21              1 1 113 140 0=32 1=3 11=3 12=1 13=1 2=1 3=1 4=-233 5=1 6=9216 9=1
+Convolution              conv_119                 1 1 140 141 0=32 1=3 11=3 12=1 13=1 2=1 3=1 4=-233 5=1 6=9216
+BinaryOp                 add_21                   2 1 141 112 142 0=0
+ReLU                     relu_54                  1 1 142 143
+Split                    splitncnn_23             1 2 143 144 145
+Convolution              convrelu_22              1 1 145 146 0=32 1=3 11=3 12=1 13=1 2=1 3=1 4=-233 5=1 6=9216 9=1
+Convolution              conv_121                 1 1 146 147 0=32 1=3 11=3 12=1 13=1 2=1 3=1 4=-233 5=1 6=9216
+BinaryOp                 add_22                   2 1 147 144 148 0=0
+ReLU                     relu_56                  1 1 148 149
+Split                    splitncnn_24             1 4 149 150 151 152 153
+Convolution              convrelu_23              1 1 121 154 0=64 1=3 11=3 12=1 13=1 2=1 3=1 4=-233 5=1 6=36864 9=1
+Convolution              conv_123                 1 1 154 155 0=64 1=3 11=3 12=1 13=1 2=1 3=1 4=-233 5=1 6=36864
+BinaryOp                 add_23                   2 1 155 120 156 0=0
+ReLU                     relu_58                  1 1 156 157
+Split                    splitncnn_25             1 2 157 158 159
+Convolution              convrelu_24              1 1 159 160 0=64 1=3 11=3 12=1 13=1 2=1 3=1 4=-233 5=1 6=36864 9=1
+Convolution              conv_125                 1 1 160 161 0=64 1=3 11=3 12=1 13=1 2=1 3=1 4=-233 5=1 6=36864
+BinaryOp                 add_24                   2 1 161 158 162 0=0
+ReLU                     relu_60                  1 1 162 163
+Split                    splitncnn_26             1 4 163 164 165 166 167
+Convolution              convrelu_25              1 1 125 168 0=128 1=3 11=3 12=1 13=1 2=1 3=1 4=-233 5=1 6=147456 9=1
+Convolution              conv_127                 1 1 168 169 0=128 1=3 11=3 12=1 13=1 2=1 3=1 4=-233 5=1 6=147456
+BinaryOp                 add_25                   2 1 169 124 170 0=0
+ReLU                     relu_62                  1 1 170 171
+Split                    splitncnn_27             1 2 171 172 173
+Convolution              convrelu_26              1 1 173 174 0=128 1=3 11=3 12=1 13=1 2=1 3=1 4=-233 5=1 6=147456 9=1
+Convolution              conv_129                 1 1 174 175 0=128 1=3 11=3 12=1 13=1 2=1 3=1 4=-233 5=1 6=147456
+BinaryOp                 add_26                   2 1 175 172 176 0=0
+ReLU                     relu_64                  1 1 176 177
+Split                    splitncnn_28             1 4 177 178 179 180 181
+Convolution              conv_130                 1 1 153 182 0=16 1=1 11=1 12=1 13=1 2=1 3=1 4=-233 5=1 6=512
+Interp                   interpolate_4            1 1 182 183 0=2 3=48 4=48 6=0
+Convolution              conv_131                 1 1 167 184 0=16 1=1 11=1 12=1 13=1 2=1 3=1 4=-233 5=1 6=1024
+Interp                   interpolate_5            1 1 184 185 0=2 3=48 4=48 6=0
+Convolution              conv_132                 1 1 181 186 0=16 1=1 11=1 12=1 13=1 2=1 3=1 4=-233 5=1 6=2048
+Interp                   interpolate_6            1 1 186 187 0=2 3=48 4=48 6=0
+BinaryOp                 add_27                   2 1 136 183 188 0=0
+BinaryOp                 add_28                   2 1 188 185 189 0=0
+BinaryOp                 add_29                   2 1 189 187 190 0=0
+ReLU                     relu_65                  1 1 190 191
+Convolution              conv_133                 1 1 139 192 0=32 1=3 11=3 12=1 13=2 2=1 3=2 4=-233 5=1 6=4608
+Convolution              conv_134                 1 1 166 193 0=32 1=1 11=1 12=1 13=1 2=1 3=1 4=-233 5=1 6=2048
+Interp                   interpolate_7            1 1 193 194 0=2 3=24 4=24 6=0
+Convolution              conv_135                 1 1 180 195 0=32 1=1 11=1 12=1 13=1 2=1 3=1 4=-233 5=1 6=4096
+Interp                   interpolate_8            1 1 195 196 0=2 3=24 4=24 6=0
+BinaryOp                 add_30                   2 1 150 192 197 0=0
+BinaryOp                 add_31                   2 1 197 194 198 0=0
+BinaryOp                 add_32                   2 1 198 196 199 0=0
+ReLU                     relu_66                  1 1 199 200
+Convolution              convrelu_27              1 1 138 201 0=16 1=3 11=3 12=1 13=2 2=1 3=2 4=-233 5=1 6=2304 9=1
+Convolution              conv_137                 1 1 201 202 0=64 1=3 11=3 12=1 13=2 2=1 3=2 4=-233 5=1 6=9216
+Convolution              conv_138                 1 1 152 203 0=64 1=3 11=3 12=1 13=2 2=1 3=2 4=-233 5=1 6=18432
+Convolution              conv_139                 1 1 179 204 0=64 1=1 11=1 12=1 13=1 2=1 3=1 4=-233 5=1 6=8192
+Interp                   interpolate_9            1 1 204 205 0=2 3=12 4=12 6=0
+BinaryOp                 add_33                   2 1 164 202 206 0=0
+BinaryOp                 add_34                   2 1 206 203 207 0=0
+BinaryOp                 add_35                   2 1 207 205 208 0=0
+ReLU                     relu_68                  1 1 208 209
+Convolution              convrelu_28              1 1 137 210 0=16 1=3 11=3 12=1 13=2 2=1 3=2 4=-233 5=1 6=2304 9=1
+Convolution              convrelu_29              1 1 210 211 0=16 1=3 11=3 12=1 13=2 2=1 3=2 4=-233 5=1 6=2304 9=1
+Convolution              conv_142                 1 1 211 212 0=128 1=3 11=3 12=1 13=2 2=1 3=2 4=-233 5=1 6=18432
+Convolution              convrelu_30              1 1 151 213 0=32 1=3 11=3 12=1 13=2 2=1 3=2 4=-233 5=1 6=9216 9=1
+Convolution              conv_144                 1 1 213 214 0=128 1=3 11=3 12=1 13=2 2=1 3=2 4=-233 5=1 6=36864
+Convolution              conv_145                 1 1 165 215 0=128 1=3 11=3 12=1 13=2 2=1 3=2 4=-233 5=1 6=73728
+BinaryOp                 add_36                   2 1 178 212 216 0=0
+BinaryOp                 add_37                   2 1 216 214 217 0=0
+BinaryOp                 add_38                   2 1 217 215 218 0=0
+ReLU                     relu_72                  1 1 218 219
+Interp                   interpolate_10           1 1 200 220 0=2 3=48 4=48 6=0
+Interp                   interpolate_11           1 1 209 221 0=2 3=48 4=48 6=0
+Interp                   interpolate_12           1 1 219 222 0=2 3=48 4=48 6=0
+Concat                   cat_0                    4 1 191 220 221 222 223 0=0
+Convolution              convrelu_31              1 1 223 224 0=240 1=1 11=1 12=1 13=1 2=1 3=1 4=-233 5=1 6=57600 9=1
+Convolution              conv_147                 1 1 224 225 0=2 1=1 11=1 12=1 13=1 14=0 2=1 3=1 4=0 5=1 6=480
+Interp                   interpolate_13           1 1 225 226 0=2 3=192 4=192 6=0
+Noop softmax_74 1 1 226 out0

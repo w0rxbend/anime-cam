@@ -5,6 +5,8 @@
 // takes part, workers are woken per call, and a call made while the pool is busy
 // (another thread, or a nested call) simply runs inline on the caller.
 
+#include <type_traits>
+
 namespace acam {
 
 // std::thread::hardware_concurrency() clamped to 1..64.
@@ -28,8 +30,10 @@ void parallel_for(int begin, int end, int threads, int grain, Fn&& fn) {
         fn(begin, end);
         return;
     }
-    auto thunk = [](void* ctx, int lo, int hi) { (*static_cast<Fn*>(ctx))(lo, hi); };
-    detail::parallel_run(begin, end, threads, grain, thunk, static_cast<void*>(&fn));
+    // Fn is a reference type when the caller passes a named callable.
+    using Callable = std::remove_reference_t<Fn>;
+    auto thunk = [](void* ctx, int lo, int hi) { (*static_cast<Callable*>(ctx))(lo, hi); };
+    detail::parallel_run(begin, end, threads, grain, thunk, const_cast<void*>(static_cast<const void*>(&fn)));
 }
 
 } // namespace acam

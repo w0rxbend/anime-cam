@@ -1,6 +1,7 @@
 #include "server/stream_server.hpp"
 #include "server/socket_io.hpp"
 #include "server/web/camera_page.hpp"
+#include "server/web/help_page.hpp"
 
 #include <algorithm>
 #include <arpa/inet.h>
@@ -11,7 +12,10 @@
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <new>
+#include <optional>
 #include <poll.h>
+#include <string>
+#include <string_view>
 #include <sys/eventfd.h>
 #include <sys/socket.h>
 #include <sys/uio.h>
@@ -26,6 +30,27 @@ namespace {
 constexpr size_t kMaxHttpHeaderBytes = 8192;
 constexpr size_t kHttpWorkerCount = 8;
 constexpr size_t kMaxPendingHttpClients = 32;
+constexpr int kListenBacklog = 32;
+constexpr int kMinTcpPort = 1;
+constexpr int kMaxTcpPort = 65535;
+
+// accept_loop() timing: how often dead stream/SSE clients are collected (also the poll timeout,
+// so maintenance runs on an idle server), and how long to back off after a failed poll/accept.
+constexpr auto kMaintenanceInterval = std::chrono::milliseconds(150);
+constexpr auto kAcceptErrorBackoff = std::chrono::milliseconds(20);
+constexpr auto kFdExhaustionBackoff = std::chrono::milliseconds(50);
+
+// Bounds applied to ServerConfig::snapshot_wait_ms.
+constexpr int kMinSnapshotWaitMs = 50;
+constexpr int kMaxSnapshotWaitMs = 60'000;
+
+std::string errno_message(std::string_view what, int err_no) {
+    return std::string(what) + " failed: " + std::generic_category().message(err_no);
+}
+
+std::string bind_error_message(const ServerConfig& cfg, int err_no) {
+    return errno_message("bind(" + cfg.host + ":" + std::to_string(cfg.port) + ")", err_no);
+}
 
 bool is_ipv4_loopback(in_addr addr) {
     return (ntohl(addr.s_addr) & 0xFF000000u) == 0x7F000000u;
@@ -34,8 +59,7 @@ bool is_ipv4_loopback(in_addr addr) {
 bool probe_ipv4_bindable(in_addr addr, const ServerConfig& cfg, std::string& err) {
     ScopedFd probe_sock(::socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0));
     if (!probe_sock.valid()) {
-        const int err_no = errno;
-        err = "socket() failed: " + std::generic_category().message(err_no);
+        err = errno_message("socket()", errno);
         return false;
     }
     sockaddr_in probe_addr{};
@@ -43,16 +67,70 @@ bool probe_ipv4_bindable(in_addr addr, const ServerConfig& cfg, std::string& err
     probe_addr.sin_addr = addr;
     probe_addr.sin_port = 0;
     if (::bind(probe_sock.get(), reinterpret_cast<sockaddr*>(&probe_addr), sizeof(probe_addr)) != 0) {
-        const int err_no = errno;
-        err = "bind(" + cfg.host + ":" + std::to_string(cfg.port) + ") failed: " +
-              std::generic_category().message(err_no);
+        err = bind_error_message(cfg, errno);
         return false;
     }
     return true;
 }
 
+bool is_ipv4_any(in_addr addr) {
+    return addr.s_addr == htonl(INADDR_ANY);
+}
+
+// Two listeners on the same port collide when they bind the same address or either is 0.0.0.0.
+bool ipv4_binds_overlap(in_addr a, in_addr b) {
+    return a.s_addr == b.s_addr || is_ipv4_any(a) || is_ipv4_any(b);
+}
+
+// Fills `addr` from cfg.host / cfg.port (the port must already be range-checked). False when
+// cfg.host is not a dotted-quad IPv4 address.
+bool parse_listen_address(const ServerConfig& cfg, sockaddr_in& addr) {
+    addr = {};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(static_cast<uint16_t>(cfg.port));
+    return cfg.host.find('\0') == std::string::npos &&
+           ::inet_pton(AF_INET, cfg.host.c_str(), &addr.sin_addr) == 1;
+}
+
+// Returns a non-blocking socket listening on `addr`, or an invalid ScopedFd with `err` set.
+ScopedFd bind_listening_socket(const sockaddr_in& addr, const ServerConfig& cfg, std::string& err) {
+    ScopedFd listen_sock(::socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0));
+    if (!listen_sock.valid()) {
+        err = errno_message("socket()", errno);
+        return ScopedFd{};
+    }
+
+    // Best effort: without SO_REUSEADDR a quick restart may fail in bind(), which is reported below.
+    const int reuse_addr = 1;
+    (void)::setsockopt(listen_sock.get(), SOL_SOCKET, SO_REUSEADDR, &reuse_addr, sizeof(reuse_addr));
+
+    if (::bind(listen_sock.get(), reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) != 0) {
+        err = bind_error_message(cfg, errno);
+        return ScopedFd{};
+    }
+
+    if (::listen(listen_sock.get(), kListenBacklog) != 0) {
+        err = errno_message("listen()", errno);
+        return ScopedFd{};
+    }
+    return listen_sock;
+}
+
+// accept4() failures that say nothing about the listener: the next poll() simply retries.
+bool is_transient_accept_error(int err_no) {
+    return err_no == EINTR || err_no == EAGAIN || err_no == EWOULDBLOCK || err_no == ECONNABORTED;
+}
+
+bool is_fd_exhaustion_error(int err_no) {
+    return err_no == EMFILE || err_no == ENFILE;
+}
+
 bool is_head_request_prefix(std::string_view raw) {
     return raw.starts_with("HEAD ");
+}
+
+bool is_ascii_alnum(char c) {
+    return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9');
 }
 
 constexpr std::string_view kDefaultInfoJson = R"({"ok":true,"styles":[]})";
@@ -64,9 +142,7 @@ constexpr size_t kMaxControlNumberLen = 32;
 bool is_valid_control_name(std::string_view v) {
     if (v.empty() || v.size() > kMaxControlNameLen) return false;
     for (const char c : v) {
-        const bool ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
-                        c == '_' || c == '.' || c == '-';
-        if (!ok) return false;
+        if (!is_ascii_alnum(c) && c != '_' && c != '.' && c != '-') return false;
     }
     return true;
 }
@@ -113,6 +189,102 @@ bool parse_control_strength(std::string_view v, float& out) {
     return true;
 }
 
+bool is_hex_digit(char c) {
+    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+}
+
+// "rgb" or "rrggbb".
+bool is_hex_color_digits(std::string_view v) {
+    return (v.size() == 3 || v.size() == 6) && std::all_of(v.begin(), v.end(), is_hex_digit);
+}
+
+// Backdrop value of POST /api/control, normalised into `out`:
+//   rgb, rrggbb     bare hex digits -> "#rgb" / "#rrggbb". Checked before the names, so a
+//                   backdrop name must never consist of 3 or 6 hex digits.
+//   %23rgb, %23rrggbb  the same with a percent-encoded "#"
+//   name            [A-Za-z0-9_-]{1,32}  (off, blur, a preset, a colour name, "image")
+//   blur:<number>   plain decimal strength
+// Nothing that could name a file gets through: no '/', no '.', no other escapes.
+bool parse_control_backdrop(std::string_view v, std::string& out) {
+    constexpr size_t kMaxBackdropNameLen = 32;
+    constexpr std::string_view kEncodedHash = "%23";
+    if (v.starts_with(kEncodedHash) || is_hex_color_digits(v)) {
+        const std::string_view hex = v.starts_with(kEncodedHash) ? v.substr(kEncodedHash.size()) : v;
+        if (!is_hex_color_digits(hex)) return false;
+        out = "#" + std::string(hex);
+        return true;
+    }
+    constexpr std::string_view kBlurPrefix = "blur:";
+    if (v.starts_with(kBlurPrefix)) {
+        float ignored = 0.0f;
+        const std::string_view number = v.substr(kBlurPrefix.size());
+        if (number.empty() || number[0] == '-' || !parse_control_strength(number, ignored)) return false;
+        out = std::string(v);
+        return true;
+    }
+    if (v.empty() || v.size() > kMaxBackdropNameLen) return false;
+    for (const char c : v) {
+        if (!is_ascii_alnum(c) && c != '_' && c != '-') return false;
+    }
+    out = std::string(v);
+    return true;
+}
+
+// Per-parameter setters for parse_control_query(): each fails when the parameter was already
+// seen in this query or its value is malformed, and leaves `field` untouched in that case.
+bool set_control_name(std::optional<std::string>& field, std::string_view value) {
+    if (field || !is_valid_control_name(value)) return false;
+    field = std::string(value);
+    return true;
+}
+
+bool set_control_backdrop(std::optional<std::string>& field, std::string_view value) {
+    std::string name;
+    if (field || !parse_control_backdrop(value, name)) return false;
+    field = std::move(name);
+    return true;
+}
+
+bool set_control_strength(std::optional<float>& field, std::string_view value) {
+    float f = 0.0f;
+    if (field || !parse_control_strength(value, f)) return false;
+    field = f;
+    return true;
+}
+
+bool set_control_bool(std::optional<bool>& field, std::string_view value) {
+    bool b = false;
+    if (field || !parse_control_bool(value, b)) return false;
+    field = b;
+    return true;
+}
+
+bool set_control_param(ControlRequest& req, std::string_view key, std::string_view value) {
+    if (key == "style") return set_control_name(req.style, value);
+    if (key == "background") return set_control_name(req.background, value);
+    if (key == "region") return set_control_name(req.region, value);
+    if (key == "backdrop") return set_control_backdrop(req.backdrop, value);
+    if (key == "beauty") return set_control_strength(req.beauty, value);
+    if (key == "beauty_detail") return set_control_strength(req.beauty_detail, value);
+    if (key == "stylize") return set_control_bool(req.stylize, value);
+    if (key == "mirror") return set_control_bool(req.mirror, value);
+    if (key == "strength") return set_control_strength(req.strength, value);
+    return false; // unknown parameter
+}
+
+// Field-wise latest-wins merge: fields absent from `from` keep their value in `into`.
+void merge_control_request(ControlRequest& into, ControlRequest&& from) {
+    if (from.style) into.style = std::move(from.style);
+    if (from.stylize) into.stylize = from.stylize;
+    if (from.strength) into.strength = from.strength;
+    if (from.mirror) into.mirror = from.mirror;
+    if (from.background) into.background = std::move(from.background);
+    if (from.region) into.region = std::move(from.region);
+    if (from.backdrop) into.backdrop = std::move(from.backdrop);
+    if (from.beauty) into.beauty = from.beauty;
+    if (from.beauty_detail) into.beauty_detail = from.beauty_detail;
+}
+
 } // namespace
 
 bool parse_control_query(std::string_view query, ControlRequest& out) {
@@ -129,30 +301,7 @@ bool parse_control_query(std::string_view query, ControlRequest& out) {
         const std::string_view key = (eq == std::string_view::npos) ? pair : pair.substr(0, eq);
         const std::string_view value = (eq == std::string_view::npos) ? std::string_view{} : pair.substr(eq + 1);
 
-        if (key == "style") {
-            if (parsed.style || !is_valid_control_name(value)) return false;
-            parsed.style = std::string(value);
-        } else if (key == "background") {
-            if (parsed.background || !is_valid_control_name(value)) return false;
-            parsed.background = std::string(value);
-        } else if (key == "region") {
-            if (parsed.region || !is_valid_control_name(value)) return false;
-            parsed.region = std::string(value);
-        } else if (key == "stylize") {
-            bool b = false;
-            if (parsed.stylize || !parse_control_bool(value, b)) return false;
-            parsed.stylize = b;
-        } else if (key == "mirror") {
-            bool b = false;
-            if (parsed.mirror || !parse_control_bool(value, b)) return false;
-            parsed.mirror = b;
-        } else if (key == "strength") {
-            float f = 0.0f;
-            if (parsed.strength || !parse_control_strength(value, f)) return false;
-            parsed.strength = f;
-        } else {
-            return false;
-        }
+        if (!set_control_param(parsed, key, value)) return false;
     }
     if (!parsed.any()) return false;
     out = std::move(parsed);
@@ -167,16 +316,13 @@ StreamServer::~StreamServer() {
 
 bool StreamServer::open_listen_socket(const ServerConfig& cfg, ScopedFd& out_sock, std::string& err) {
     out_sock.reset();
-    if (cfg.port < 1 || cfg.port > 65535) {
+    if (cfg.port < kMinTcpPort || cfg.port > kMaxTcpPort) {
         err = "Invalid port (expected 1..65535): " + std::to_string(cfg.port);
         return false;
     }
 
     sockaddr_in addr{};
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons(static_cast<uint16_t>(cfg.port));
-    if (cfg.host.find('\0') != std::string::npos ||
-        ::inet_pton(AF_INET, cfg.host.c_str(), &addr.sin_addr) != 1) {
+    if (!parse_listen_address(cfg, addr)) {
         err = "Invalid bind IPv4 address: " + cfg.host;
         return false;
     }
@@ -187,43 +333,25 @@ bool StreamServer::open_listen_socket(const ServerConfig& cfg, ScopedFd& out_soc
         was_running && (::inet_pton(AF_INET, cfg_.host.c_str(), &running_addr) == 1);
     const bool overlapping_running_endpoint =
         has_running_addr && cfg.port == cfg_.port &&
-        (addr.sin_addr.s_addr == running_addr.s_addr ||
-         addr.sin_addr.s_addr == htonl(INADDR_ANY) ||
-         running_addr.s_addr == htonl(INADDR_ANY));
+        ipv4_binds_overlap(addr.sin_addr, running_addr);
     if (overlapping_running_endpoint) {
         // Probe unassignable non-loopback targets before tearing down a live 0.0.0.0 listener.
-        if (running_addr.s_addr == htonl(INADDR_ANY) &&
-            addr.sin_addr.s_addr != htonl(INADDR_ANY) &&
+        if (is_ipv4_any(running_addr) &&
+            !is_ipv4_any(addr.sin_addr) &&
             !is_ipv4_loopback(addr.sin_addr) &&
             !probe_ipv4_bindable(addr.sin_addr, cfg, err)) {
             return false;
         }
+        // The old listener would make bind() fail with EADDRINUSE, so it has to go first.
         stop();
     }
 
-    ScopedFd listen_sock(::socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0));
+    ScopedFd listen_sock = bind_listening_socket(addr, cfg, err);
     if (!listen_sock.valid()) {
-        const int err_no = errno;
-        err = "socket() failed: " + std::generic_category().message(err_no);
         return false;
     }
 
-    int opt = 1;
-    ::setsockopt(listen_sock.get(), SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
-
-    if (::bind(listen_sock.get(), reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
-        const int err_no = errno;
-        err = "bind(" + cfg.host + ":" + std::to_string(cfg.port) + ") failed: " +
-              std::generic_category().message(err_no);
-        return false;
-    }
-
-    if (::listen(listen_sock.get(), 32) != 0) {
-        const int err_no = errno;
-        err = "listen() failed: " + std::generic_category().message(err_no);
-        return false;
-    }
-
+    // A non-overlapping old listener is kept alive until the new one is known to work.
     if (!overlapping_running_endpoint) {
         stop();
     }
@@ -238,8 +366,7 @@ bool StreamServer::start(const ServerConfig& cfg, std::string& err) {
     // socket so a failure here leaves an already-running server untouched.
     ScopedFd wake_sock(::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC));
     if (!wake_sock.valid()) {
-        const int err_no = errno;
-        err = "eventfd() failed: " + std::generic_category().message(err_no);
+        err = errno_message("eventfd()", errno);
         return false;
     }
 
@@ -389,27 +516,42 @@ std::string StreamServer::status_json() const {
     return info_json_.empty() ? std::string(kDefaultInfoJson) : info_json_;
 }
 
+// Out-of-memory in one collector must not skip the other or end the accept thread.
+void StreamServer::run_maintenance() {
+    try {
+        mjpeg_.reap_finished();
+    } catch (const std::bad_alloc&) {
+    }
+    try {
+        state_sse_.prune_disconnected();
+    } catch (const std::bad_alloc&) {
+    }
+}
+
+// Hands an accepted connection to the worker pool. When the queue is full, the server is
+// stopping or the push runs out of memory, the connection is dropped (closed) instead.
+void StreamServer::enqueue_http_client(ScopedFd client_fd) {
+    bool queued = false;
+    try {
+        std::lock_guard<std::mutex> lk(http_queue_mu_);
+        if (!http_stopping_ && http_client_queue_.size() < kMaxPendingHttpClients) {
+            http_client_queue_.push_back(std::move(client_fd));
+            queued = true;
+        }
+    } catch (const std::bad_alloc&) {
+    }
+    if (queued) {
+        http_queue_cv_.notify_one();
+    }
+}
+
 void StreamServer::accept_loop() {
     auto last_maintenance = std::chrono::steady_clock::now();
     bool poll_wake_fd = (wake_fd_ >= 0);
 
-    auto prune_sse = [](SseChannel& ch) {
-        try {
-            ch.prune_disconnected();
-        } catch (const std::bad_alloc&) {
-        }
-    };
-    auto run_maintenance = [&]() {
-        try {
-            mjpeg_.reap_finished();
-        } catch (const std::bad_alloc&) {
-        }
-        prune_sse(state_sse_);
-    };
-
     while (running_.load(std::memory_order_acquire)) {
         const auto now = std::chrono::steady_clock::now();
-        if (now - last_maintenance >= std::chrono::milliseconds(150)) {
+        if (now - last_maintenance >= kMaintenanceInterval) {
             run_maintenance();
             last_maintenance = now;
         }
@@ -424,11 +566,11 @@ void StreamServer::accept_loop() {
             nfds = 2;
         }
 
-        const int pr = ::poll(pfds, nfds, 150);
+        const int pr = ::poll(pfds, nfds, static_cast<int>(kMaintenanceInterval.count()));
         if (pr < 0) {
             if (errno == EINTR) continue;
             if (!running_.load(std::memory_order_acquire)) break;
-            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            std::this_thread::sleep_for(kAcceptErrorBackoff);
             continue;
         }
         if (pr == 0) {
@@ -442,43 +584,31 @@ void StreamServer::accept_loop() {
         }
         if (pfds[0].revents & (POLLERR | POLLHUP | POLLNVAL)) {
             if (!running_.load(std::memory_order_acquire)) break;
-            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            std::this_thread::sleep_for(kAcceptErrorBackoff);
             continue;
         }
         if (!(pfds[0].revents & POLLIN)) {
             continue;
         }
 
-        sockaddr_in cli{};
-        socklen_t len = sizeof(cli);
-        const int cfd = ::accept4(listen_fd_, reinterpret_cast<sockaddr*>(&cli), &len, SOCK_CLOEXEC);
+        // The peer address is not needed: access control works on the Host / Origin headers.
+        const int cfd = ::accept4(listen_fd_, nullptr, nullptr, SOCK_CLOEXEC);
         if (cfd < 0) {
-            if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK || errno == ECONNABORTED) {
+            const int accept_errno = errno;
+            if (is_transient_accept_error(accept_errno)) {
                 continue;
             }
-            if (errno == EMFILE || errno == ENFILE) {
+            if (is_fd_exhaustion_error(accept_errno)) {
+                // Collect dead stream/SSE clients right away to get descriptors back.
                 run_maintenance();
-                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                std::this_thread::sleep_for(kFdExhaustionBackoff);
             } else {
                 if (!running_.load(std::memory_order_acquire)) break;
-                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                std::this_thread::sleep_for(kAcceptErrorBackoff);
             }
             continue;
         }
-        ScopedFd accepted_fd(cfd);
-
-        bool queued = false;
-        try {
-            std::lock_guard<std::mutex> lk(http_queue_mu_);
-            if (!http_stopping_ && http_client_queue_.size() < kMaxPendingHttpClients) {
-                http_client_queue_.push_back(std::move(accepted_fd));
-                queued = true;
-            }
-        } catch (const std::bad_alloc&) {
-        }
-        if (queued) {
-            http_queue_cv_.notify_one();
-        }
+        enqueue_http_client(ScopedFd(cfd));
     }
 }
 
@@ -497,8 +627,9 @@ void StreamServer::http_worker_loop() {
             http_client_queue_.pop_front();
         }
 
-        int nodelay = 1;
-        ::setsockopt(client_fd.get(), IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
+        // Best effort: a response still goes out without TCP_NODELAY, only later.
+        const int nodelay = 1;
+        (void)::setsockopt(client_fd.get(), IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
 
         try {
             handle_client(std::move(client_fd));
@@ -573,9 +704,7 @@ void StreamServer::send_http_response(int fd, const HttpResponseSpec& resp) cons
     hdr += kNoSniffHeader;
     hdr += kVaryOriginHeader;
     append_loopback_cors_header(hdr, resp.origin);
-    if (!resp.extra_headers.empty()) {
-        hdr.append(resp.extra_headers.data(), resp.extra_headers.size());
-    }
+    hdr += resp.extra_headers;
     hdr += "Connection: close\r\n\r\n";
 
     const bool omit_body = resp.head_only || resp.no_content;
@@ -610,16 +739,21 @@ void StreamServer::send_method_not_allowed(int fd, std::string_view allow_header
                                         std::string_view origin, bool head_only,
                                         std::string_view extra_headers) const {
     std::string extra = "Allow: ";
-    extra.append(allow_header.data(), allow_header.size());
+    extra += allow_header;
     extra += "\r\n";
-    if (!extra_headers.empty()) {
-        extra.append(extra_headers.data(), extra_headers.size());
-    }
+    extra += extra_headers;
     send_http_response(fd, {.status = "405 Method Not Allowed",
                             .content_type = "text/plain",
                             .body = "Method Not Allowed",
                             .origin = origin,
                             .extra_headers = extra,
+                            .head_only = head_only});
+}
+
+void StreamServer::send_bad_request(int fd, bool head_only) const {
+    send_http_response(fd, {.status = "400 Bad Request",
+                            .content_type = "text/plain",
+                            .body = "Bad Request",
                             .head_only = head_only});
 }
 
@@ -634,20 +768,32 @@ void StreamServer::send_cross_origin_forbidden(int fd,
                             .head_only = head_only});
 }
 
+// The camera page: /, /camera, /camera.html and /camera/<style> for every configured style.
+// All of them serve the same document; the page reads its settings from its own address.
+bool StreamServer::is_camera_page_target(std::string_view target) const {
+    if (target == "/" || target == "/camera" || target == "/camera.html") {
+        return true;
+    }
+    constexpr std::string_view kStylePrefix = "/camera/";
+    if (!target.starts_with(kStylePrefix)) {
+        return false;
+    }
+    const std::string_view style = target.substr(kStylePrefix.size());
+    return std::find(cfg_.camera_styles.begin(), cfg_.camera_styles.end(), style) != cfg_.camera_styles.end();
+}
+
 StreamServer::RouteOutcome StreamServer::handle_page_route(int fd, const HttpRequestContext& req) const {
-    const std::string_view target = req.line.target;
-    if (target != "/" && target != "/camera" && target != "/camera.html") {
+    const bool is_help = (req.line.target == "/help");
+    if (!is_help && !is_camera_page_target(req.line.target)) {
         return RouteOutcome::NotMatched;
     }
-    const std::string_view html = kCameraPageHtml;
-
     if (!req.is_get && !req.is_head) {
         send_method_not_allowed(fd, "GET, HEAD", req.cors_origin, req.is_head);
         return RouteOutcome::Responded;
     }
     send_http_response(fd, {.status = "200 OK",
                             .content_type = "text/html; charset=utf-8",
-                            .body = html,
+                            .body = is_help ? kHelpPageHtml : kCameraPageHtml,
                             .origin = req.cors_origin,
                             .extra_headers = kPageSecurityHeaders,
                             .head_only = req.is_head});
@@ -698,8 +844,8 @@ StreamServer::RouteOutcome StreamServer::handle_snapshot_route(int fd, const Htt
         return RouteOutcome::Responded;
     }
 
-    const auto jpg = mjpeg_.wait_snapshot(
-        std::chrono::milliseconds(std::clamp(cfg_.snapshot_wait_ms, 50, 60'000)));
+    const auto jpg = mjpeg_.wait_snapshot(std::chrono::milliseconds(
+        std::clamp(cfg_.snapshot_wait_ms, kMinSnapshotWaitMs, kMaxSnapshotWaitMs)));
     if (!running_.load(std::memory_order_acquire)) {
         return RouteOutcome::Responded;
     }
@@ -738,6 +884,25 @@ StreamServer::RouteOutcome StreamServer::handle_sse_route(int fd, const HttpRequ
                : RouteOutcome::Responded;
 }
 
+StreamServer::RouteOutcome StreamServer::handle_state_route(int fd, const HttpRequestContext& req) const {
+    if (!req.is_get && !req.is_head) {
+        send_method_not_allowed(fd, "GET, HEAD", req.cors_origin, req.is_head, kCorpSameSite);
+        return RouteOutcome::Responded;
+    }
+    if (!req.origin_allowed) {
+        send_cross_origin_forbidden(fd, kCorpSameSite, req.is_head);
+        return RouteOutcome::Responded;
+    }
+    const std::string body = state_sse_.snapshot();
+    send_http_response(fd, {.status = "200 OK",
+                            .content_type = "application/json",
+                            .body = body,
+                            .origin = req.cors_origin,
+                            .extra_headers = kCorpSameSite,
+                            .head_only = req.is_head});
+    return RouteOutcome::Responded;
+}
+
 StreamServer::RouteOutcome StreamServer::handle_api_route(int fd, const HttpRequestContext& req) {
     const std::string_view target = req.line.target;
 
@@ -755,27 +920,8 @@ StreamServer::RouteOutcome StreamServer::handle_api_route(int fd, const HttpRequ
         return RouteOutcome::Responded;
     }
 
-    auto respond_sse_state = [&](const SseChannel& channel) -> RouteOutcome {
-        if (!req.is_get && !req.is_head) {
-            send_method_not_allowed(fd, "GET, HEAD", req.cors_origin, req.is_head, kCorpSameSite);
-            return RouteOutcome::Responded;
-        }
-        if (!req.origin_allowed) {
-            send_cross_origin_forbidden(fd, kCorpSameSite, req.is_head);
-            return RouteOutcome::Responded;
-        }
-        const std::string body = channel.snapshot();
-        send_http_response(fd, {.status = "200 OK",
-                                .content_type = "application/json",
-                                .body = body,
-                                .origin = req.cors_origin,
-                                .extra_headers = kCorpSameSite,
-                                .head_only = req.is_head});
-        return RouteOutcome::Responded;
-    };
-
     if (target == "/api/state") {
-        return respond_sse_state(state_sse_);
+        return handle_state_route(fd, req);
     }
     if (target == "/api/events") {
         return handle_sse_route(fd, req, state_sse_);
@@ -808,15 +954,10 @@ StreamServer::RouteOutcome StreamServer::handle_control_api_route(int fd, const 
     }
 
     {
-        // Field-wise latest-wins merge so a burst of key presses between two pipeline polls
+        // Merged rather than replaced so a burst of key presses between two pipeline polls
         // never loses an unrelated setting.
         std::lock_guard<std::mutex> lk(control_mu_);
-        if (parsed.style) pending_control_.style = std::move(parsed.style);
-        if (parsed.stylize) pending_control_.stylize = parsed.stylize;
-        if (parsed.strength) pending_control_.strength = parsed.strength;
-        if (parsed.mirror) pending_control_.mirror = parsed.mirror;
-        if (parsed.background) pending_control_.background = std::move(parsed.background);
-        if (parsed.region) pending_control_.region = std::move(parsed.region);
+        merge_control_request(pending_control_, std::move(parsed));
         control_pending_ = true;
     }
 
@@ -841,19 +982,13 @@ void StreamServer::handle_client(ScopedFd fd) {
         return;
     }
     if (read_status == HttpReadStatus::Malformed) {
-        send_http_response(fd.get(), {.status = "400 Bad Request",
-                                      .content_type = "text/plain",
-                                      .body = "Bad Request",
-                                      .head_only = is_head_request_prefix(raw_req)});
+        send_bad_request(fd.get(), is_head_request_prefix(raw_req));
         return;
     }
 
     const size_t hdr_end = raw_req.find("\r\n\r\n");
     if (hdr_end == std::string::npos) {
-        send_http_response(fd.get(), {.status = "400 Bad Request",
-                                      .content_type = "text/plain",
-                                      .body = "Bad Request",
-                                      .head_only = is_head_request_prefix(raw_req)});
+        send_bad_request(fd.get(), is_head_request_prefix(raw_req));
         return;
     }
     const std::string_view header_block(raw_req.data(), hdr_end + 2);
@@ -861,10 +996,7 @@ void StreamServer::handle_client(ScopedFd fd) {
     HttpRequestContext req{};
     if (!parse_http_request_line(header_block, req.line) ||
         !validate_http_header_block(header_block)) {
-        send_http_response(fd.get(), {.status = "400 Bad Request",
-                                      .content_type = "text/plain",
-                                      .body = "Bad Request",
-                                      .head_only = is_head_request_prefix(raw_req)});
+        send_bad_request(fd.get(), is_head_request_prefix(raw_req));
         return;
     }
 
@@ -876,11 +1008,7 @@ void StreamServer::handle_client(ScopedFd fd) {
     req.is_post = (req.line.method == "POST");
 
     if (host.duplicate || (!host.present && req.line.version == "HTTP/1.1")) {
-        send_http_response(fd.get(), {.status = "400 Bad Request",
-                                      .content_type = "text/plain",
-                                      .body = "Bad Request",
-                                      .origin = {},
-                                      .head_only = req.is_head});
+        send_bad_request(fd.get(), req.is_head);
         return;
     }
     if (host.present && !is_allowed_host(host.value, cfg_.host, cfg_.port)) {

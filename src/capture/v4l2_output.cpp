@@ -1,46 +1,20 @@
 #include "capture/v4l2_output.hpp"
 
+#include "capture/capture_internal.hpp"
+
 #include <algorithm>
 #include <cerrno>
 #include <fcntl.h>
 #include <limits>
 #include <linux/videodev2.h>
 #include <new>
-#include <sys/ioctl.h>
-#include <sys/stat.h>
-#include <system_error>
 #include <unistd.h>
 
 namespace acam {
 
 namespace {
 
-constexpr int kMaxImageDim = 8192;
-constexpr int kMinFps = 1;
-constexpr int kMaxFps = 1000;
-
-int xioctl(int fd, unsigned long req, void* arg) {
-    int r;
-    do {
-        r = ::ioctl(fd, req, arg);
-    } while (r == -1 && errno == EINTR);
-    return r;
-}
-
-std::string format_errno(int err_no) {
-    return std::generic_category().message(err_no);
-}
-
-std::string fourcc_to_string(uint32_t fmt) {
-    char s[5] = {
-        static_cast<char>(fmt & 0xFF),
-        static_cast<char>((fmt >> 8) & 0xFF),
-        static_cast<char>((fmt >> 16) & 0xFF),
-        static_cast<char>((fmt >> 24) & 0xFF),
-        '\0',
-    };
-    return std::string(s);
-}
+using namespace capture_detail;
 
 // BT.601 limited-range integer approximation (8-bit fixed point, round to nearest).
 // Results are provably within 16..235 (luma) and 16..240 (chroma) for 0..255 inputs.
@@ -113,45 +87,16 @@ bool V4L2Output::open(const std::string& device_path, int width, int height, int
         return false;
     }
 
-    struct OpenCleanupGuard {
-        V4L2Output* out = nullptr;
-        bool committed = false;
-        ~OpenCleanupGuard() {
-            if (out && !committed) {
-                out->close();
-            }
-        }
-    };
-    OpenCleanupGuard cleanup{this, false};
+    CloseUnlessCommitted<V4L2Output> cleanup(*this);
 
     // O_NONBLOCK only guards the open() itself against FIFOs / odd nodes; it is cleared
     // below once the node is known to be a V4L2 output so write() pushes whole frames.
-    fd_ = ::open(device_path.c_str(), O_RDWR | O_NONBLOCK | O_CLOEXEC | O_NOCTTY);
-    if (fd_ < 0) {
-        const int err_no = errno;
-        err = "Cannot open " + device_path + ": " + format_errno(err_no);
-        return false;
-    }
-
-    struct stat st{};
-    if (::fstat(fd_, &st) != 0) {
-        const int err_no = errno;
-        err = "fstat failed on " + device_path + ": " + format_errno(err_no);
-        return false;
-    }
-    if (!S_ISCHR(st.st_mode)) {
-        err = "Device is not a character device: " + device_path;
-        return false;
-    }
-
     v4l2_capability cap{};
-    if (xioctl(fd_, VIDIOC_QUERYCAP, &cap) != 0) {
-        const int err_no = errno;
-        err = "VIDIOC_QUERYCAP failed on " + device_path + ": " + format_errno(err_no);
+    fd_ = open_v4l2_char_device(device_path, cap, err);
+    if (fd_ < 0) {
         return false;
     }
-    const uint32_t caps = (cap.capabilities & V4L2_CAP_DEVICE_CAPS) ? cap.device_caps
-                                                                    : cap.capabilities;
+    const uint32_t caps = v4l2_node_caps(cap);
     if ((caps & V4L2_CAP_VIDEO_OUTPUT) == 0) {
         err = "Device does not support V4L2 video output (not a v4l2loopback node?): " + device_path;
         return false;
@@ -220,7 +165,7 @@ bool V4L2Output::open(const std::string& device_path, int width, int height, int
     height_ = height;
     stride_ = stride;
     path_ = device_path;
-    cleanup.committed = true;
+    cleanup.commit();
     return true;
 }
 

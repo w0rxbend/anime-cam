@@ -20,6 +20,8 @@ constexpr double kDctRef96x112[5][2] = {
     {33.54930115, 92.3655014},  {62.72990036, 92.20410156},
 };
 
+constexpr int kMaxCropSize = 16384;
+
 bool all_finite(const double* v, int n) {
     for (int i = 0; i < n; ++i) {
         if (!std::isfinite(v[i])) {
@@ -80,7 +82,7 @@ void landmarks_d(const Landmarks5& lm, double out_xy[10]) {
 }
 
 bool valid_crop_args(int size, float scale) {
-    return size > 0 && size <= 16384 && std::isfinite(scale) && scale > 0.0f;
+    return size > 0 && size <= kMaxCropSize && std::isfinite(scale) && scale > 0.0f;
 }
 
 bool dctnet_transform_d(const Landmarks5& lm, int size, float ratio, double out[6]) {
@@ -136,6 +138,10 @@ bool to_affine(const double m[6], Affine& out) {
     }
     out = r;
     return true;
+}
+
+bool finite(const CropPose& p) {
+    return std::isfinite(p.cx) && std::isfinite(p.cy) && std::isfinite(p.log_scale) && std::isfinite(p.rotation);
 }
 
 Landmarks5 to_landmarks(const double xy[10]) {
@@ -271,6 +277,11 @@ Landmarks5 ffhq_reference_points(int size, float scale) {
     return to_landmarks(xy);
 }
 
+Landmarks5 crop_reference_points(const CropSpec& spec) {
+    return spec.kind == StyleInfo::Crop::Ffhq ? ffhq_reference_points(spec.size, spec.scale)
+                                              : dctnet_reference_points(spec.size, spec.scale);
+}
+
 bool dctnet_crop_transform(const Landmarks5& landmarks, Affine& frame_to_crop, int size, float ratio) {
     double m[6];
     return dctnet_transform_d(landmarks, size, ratio, m) && to_affine(m, frame_to_crop);
@@ -299,8 +310,7 @@ bool crop_pose(const CropSpec& spec, const Landmarks5& landmarks, CropPose& pose
     p.cy = c2f[3] * half + c2f[4] * half + c2f[5];
     p.log_scale = std::log(scale);
     p.rotation = std::atan2(c2f[3], c2f[0]);
-    if (!(scale > 0.0) || !std::isfinite(p.cx) || !std::isfinite(p.cy) ||
-        !std::isfinite(p.log_scale) || !std::isfinite(p.rotation)) {
+    if (!(scale > 0.0) || !finite(p)) {
         return false;
     }
     pose = p;
@@ -308,8 +318,7 @@ bool crop_pose(const CropSpec& spec, const Landmarks5& landmarks, CropPose& pose
 }
 
 bool pose_to_transforms(const CropPose& pose, int crop_size, Affine& crop_to_frame, Affine& frame_to_crop) {
-    if (crop_size <= 0 || !std::isfinite(pose.cx) || !std::isfinite(pose.cy) ||
-        !std::isfinite(pose.log_scale) || !std::isfinite(pose.rotation)) {
+    if (crop_size <= 0 || !finite(pose)) {
         return false;
     }
     const double s = std::exp(pose.log_scale);

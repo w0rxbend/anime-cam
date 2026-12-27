@@ -1,15 +1,58 @@
 #include "server/http_protocol.hpp"
 
 #include <cstddef>
+#include <optional>
+#include <string>
+#include <string_view>
 
 namespace acam {
 
 namespace {
 
+constexpr int kMaxTcpPort = 65535;
+constexpr size_t kMaxPortDigits = 5;
+constexpr size_t kMaxMethodLen = 16;
+constexpr size_t kMaxDnsNameLen = 253; // RFC 1035
+
 struct ParsedAuthority {
     std::string_view host;
     std::optional<int> port;
 };
+
+bool is_valid_tcp_port(int port) {
+    return port >= 1 && port <= kMaxTcpPort;
+}
+
+bool is_ascii_digit(char c) {
+    return c >= '0' && c <= '9';
+}
+
+bool is_ascii_alpha(char c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+}
+
+bool is_ascii_hex_digit(char c) {
+    return is_ascii_digit(c) || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+}
+
+// C0 controls (including bare CR, NUL and tab) or DEL.
+bool is_ctl_char(char c) {
+    const unsigned char uc = static_cast<unsigned char>(c);
+    return uc < 0x20 || uc == 0x7F;
+}
+
+// Printable ASCII without the space: everything else is illegal in a request target or authority.
+bool is_visible_ascii(char c) {
+    const unsigned char uc = static_cast<unsigned char>(c);
+    return uc > 0x20 && uc < 0x7F;
+}
+
+bool contains_ctl_char(std::string_view s) {
+    for (char c : s) {
+        if (is_ctl_char(c)) return true;
+    }
+    return false;
+}
 
 char ascii_lower(char c) {
     return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
@@ -34,21 +77,20 @@ std::string_view trim_ows(std::string_view s) {
 }
 
 std::optional<int> parse_http_port(std::string_view s) {
-    if (s.empty() || s.size() > 5 || s.front() == '0') return std::nullopt;
+    if (s.empty() || s.size() > kMaxPortDigits || s.front() == '0') return std::nullopt;
     int port = 0;
     for (char c : s) {
-        if (c < '0' || c > '9') return std::nullopt;
+        if (!is_ascii_digit(c)) return std::nullopt;
         port = port * 10 + (c - '0');
     }
-    if (port < 1 || port > 65535) return std::nullopt;
+    if (!is_valid_tcp_port(port)) return std::nullopt;
     return port;
 }
 
 std::optional<ParsedAuthority> parse_host_authority(std::string_view authority) {
     if (authority.empty()) return std::nullopt;
     for (char c : authority) {
-        const unsigned char uc = static_cast<unsigned char>(c);
-        if (uc <= 0x20 || uc >= 0x7F || c == '/' || c == '\\' || c == '@' || c == '?' || c == '#') {
+        if (!is_visible_ascii(c) || c == '/' || c == '\\' || c == '@' || c == '?' || c == '#') {
             return std::nullopt;
         }
     }
@@ -88,23 +130,22 @@ bool is_valid_wildcard_hostname(std::string_view host) {
         const std::string_view inner = host.substr(1, host.size() - 2);
         bool has_colon = false;
         for (char c : inner) {
-            const bool is_hex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
             if (c == ':') {
                 has_colon = true;
-            } else if (!is_hex && c != '.') {
+            } else if (!is_ascii_hex_digit(c) && c != '.') {
                 return false;
             }
         }
         return has_colon;
     }
 
-    if (host.size() > 253) return false;
+    if (host.size() > kMaxDnsNameLen) return false;
     if (host.front() == '.' || host.back() == '.' || host.front() == '-' || host.back() == '-') {
         return false;
     }
     char prev = '\0';
     for (char c : host) {
-        const bool is_alnum = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+        const bool is_alnum = is_ascii_digit(c) || is_ascii_alpha(c);
         if (!is_alnum && c != '-' && c != '.') return false;
         if (c == '.' && prev == '.') return false;
         prev = c;
@@ -138,8 +179,31 @@ void for_each_http_header(std::string_view header_block, Fn&& visitor) {
     }
 }
 
+// A header that must appear at most once. A repeated field leaves `value` empty.
+struct SingleHeader {
+    bool present = false;
+    bool repeated = false;
+    std::string_view value{};
+};
+
+SingleHeader find_single_header(std::string_view header_block, std::string_view lowercase_name) {
+    SingleHeader out{};
+    for_each_http_header(header_block, [&](std::string_view name, std::string_view val) {
+        if (!ascii_iequals(name, lowercase_name)) return true;
+        if (out.present) {
+            out.repeated = true;
+            out.value = {};
+            return false;
+        }
+        out.present = true;
+        out.value = val;
+        return true;
+    });
+    return out;
+}
+
 bool is_http_tchar(char c) {
-    if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')) {
+    if (is_ascii_alpha(c) || is_ascii_digit(c)) {
         return true;
     }
     switch (c) {
@@ -165,10 +229,7 @@ bool parse_http_request_line(std::string_view raw, HttpRequestLine& out) {
     if (line.empty()) return false;
 
     // Reject control chars (including bare CR, NUL, tabs, DEL) anywhere in the request line.
-    for (char c : line) {
-        const unsigned char uc = static_cast<unsigned char>(c);
-        if (uc < 0x20 || uc == 0x7F) return false;
-    }
+    if (contains_ctl_char(line)) return false;
 
     const size_t sp1 = line.find(' ');
     if (sp1 == std::string_view::npos || sp1 == 0) return false;
@@ -179,7 +240,7 @@ bool parse_http_request_line(std::string_view raw, HttpRequestLine& out) {
     const std::string_view full_target = line.substr(sp1 + 1, sp2 - sp1 - 1);
     const std::string_view version = line.substr(sp2 + 1);
 
-    if (method.size() > 16) return false;
+    if (method.size() > kMaxMethodLen) return false;
     for (char c : method) {
         if (c < 'A' || c > 'Z') return false;
     }
@@ -187,8 +248,7 @@ bool parse_http_request_line(std::string_view raw, HttpRequestLine& out) {
     if (full_target.empty()) return false;
     if (!(full_target[0] == '/' || (full_target == "*" && method == "OPTIONS"))) return false;
     for (char c : full_target) {
-        const unsigned char uc = static_cast<unsigned char>(c);
-        if (uc <= 0x20 || uc >= 0x7F) return false;
+        if (!is_visible_ascii(c)) return false;
     }
 
     if (version != "HTTP/1.1" && version != "HTTP/1.0") return false;
@@ -216,11 +276,7 @@ bool validate_http_header_block(std::string_view header_block) {
         return false;
     }
     const std::string_view req_line = header_block.substr(0, first_lf - 1);
-    if (req_line.empty()) return false;
-    for (char c : req_line) {
-        const unsigned char uc = static_cast<unsigned char>(c);
-        if (uc < 0x20 || uc == 0x7F) return false;
-    }
+    if (req_line.empty() || contains_ctl_char(req_line)) return false;
 
     size_t pos = first_lf + 1;
     while (pos < header_block.size()) {
@@ -249,8 +305,7 @@ bool validate_http_header_block(std::string_view header_block) {
 
         const std::string_view val = line.substr(colon + 1);
         for (char c : val) {
-            const unsigned char uc = static_cast<unsigned char>(c);
-            if ((uc < 0x20 && uc != 0x09) || uc == 0x7F) {
+            if (c != '\t' && is_ctl_char(c)) {
                 return false;
             }
         }
@@ -306,23 +361,12 @@ void append_loopback_cors_header(std::string& hdr, std::string_view origin) {
 }
 
 HostHeader extract_host_header(std::string_view header_block) {
-    HostHeader out{};
-    for_each_http_header(header_block, [&](std::string_view name, std::string_view val) {
-        if (!ascii_iequals(name, "host")) return true;
-        if (out.present) {
-            out.duplicate = true;
-            out.value = {};
-            return false;
-        }
-        out.present = true;
-        out.value = val;
-        return true;
-    });
-    return out;
+    const SingleHeader host = find_single_header(header_block, "host");
+    return HostHeader{.present = host.present, .duplicate = host.repeated, .value = host.value};
 }
 
 bool is_allowed_host(std::string_view host_header, std::string_view bind_host, int bind_port) {
-    if (bind_port < 1 || bind_port > 65535) return false;
+    if (!is_valid_tcp_port(bind_port)) return false;
     const auto parsed = parse_host_authority(host_header);
     if (!parsed.has_value()) return false;
 
@@ -340,19 +384,8 @@ bool is_allowed_host(std::string_view host_header, std::string_view bind_host, i
 }
 
 OriginHeader extract_origin_header(std::string_view header_block) {
-    OriginHeader out{};
-    for_each_http_header(header_block, [&](std::string_view name, std::string_view val) {
-        if (!ascii_iequals(name, "origin")) return true;
-        if (out.present) {
-            out.ambiguous = true;
-            out.value = {};
-            return false;
-        }
-        out.present = true;
-        out.value = val;
-        return true;
-    });
-    return out;
+    const SingleHeader origin = find_single_header(header_block, "origin");
+    return OriginHeader{.present = origin.present, .ambiguous = origin.repeated, .value = origin.value};
 }
 
 std::string_view extract_sec_fetch_site(std::string_view header_block) {
@@ -382,7 +415,7 @@ std::string_view extract_sec_fetch_site(std::string_view header_block) {
 bool is_allowed_origin_for_request(const OriginHeader& origin, std::string_view sec_fetch_site,
                                    std::string_view host_header, std::string_view bind_host,
                                    int bind_port) {
-    if (bind_port < 1 || bind_port > 65535) return false;
+    if (!is_valid_tcp_port(bind_port)) return false;
     if (!sec_fetch_site.empty() &&
         !ascii_iequals(sec_fetch_site, "same-origin") &&
         !ascii_iequals(sec_fetch_site, "same-site") &&

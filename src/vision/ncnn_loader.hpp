@@ -7,6 +7,7 @@
 #include <cstring>
 #include <initializer_list>
 #include <limits>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -15,6 +16,7 @@
 #include "datareader.h"
 #include "net.h"
 #include "vision/embedded_models.hpp"
+#include "vision/types.hpp"
 #if NCNN_VULKAN
 #include "command.h"
 #include "gpu.h"
@@ -47,10 +49,21 @@ inline bool is_valid_rgb24_dims(int width, int height) {
            static_cast<int64_t>(std::numeric_limits<int>::max());
 }
 
+#if NCNN_VULKAN
+// ncnn::GpuInfo::type() of a CPU / software rasterizer device (e.g. llvmpipe).
+inline constexpr int kNcnnGpuTypeCpu = 3;
+
+// True when `index` names an existing Vulkan device that is a real (non-software) GPU.
+inline bool is_hardware_vulkan_device(int index, int gpu_count) {
+    return index >= 0 && index < gpu_count &&
+           ncnn::get_gpu_info(index).type() != kNcnnGpuTypeCpu;
+}
+#endif
+
 // Resolve Vulkan vs CPU configuration.
 // `requested_gpu_index` >= 0 selects that ncnn Vulkan device when it exists and is a real GPU;
 // otherwise (-1, out of range, or a software device) ncnn's default GPU index is used.
-// Software/CPU Vulkan devices (type() == 3, e.g. llvmpipe) are always rejected -> CPU backend.
+// Software/CPU Vulkan devices (e.g. llvmpipe) are always rejected -> CPU backend.
 inline NcnnBackendConfig resolve_ncnn_backend(bool request_vulkan, int cpu_threads,
                                               int requested_gpu_index = -1, bool use_fp16 = true) {
     NcnnBackendConfig cfg;
@@ -61,12 +74,10 @@ inline NcnnBackendConfig resolve_ncnn_backend(bool request_vulkan, int cpu_threa
         const int gpu_count = ncnn::get_gpu_count();
         if (gpu_count > 0) {
             int gpu_idx = ncnn::get_default_gpu_index();
-            if (requested_gpu_index >= 0 && requested_gpu_index < gpu_count &&
-                ncnn::get_gpu_info(requested_gpu_index).type() != 3) {
+            if (is_hardware_vulkan_device(requested_gpu_index, gpu_count)) {
                 gpu_idx = requested_gpu_index;
             }
-            if (gpu_idx >= 0 && gpu_idx < gpu_count &&
-                ncnn::get_gpu_info(gpu_idx).type() != 3) {
+            if (is_hardware_vulkan_device(gpu_idx, gpu_count)) {
                 cfg.use_vulkan = true;
                 cfg.gpu_index = gpu_idx;
             }
@@ -123,6 +134,16 @@ inline bool ncnn_net_uses_fp16(const ncnn::Net& net) {
     return net.opt.use_vulkan_compute && (net.opt.use_fp16_storage || net.opt.use_fp16_packed);
 }
 
+// format_ncnn_backend_label() plus the GPU storage precision (" fp16" / " fp32") on Vulkan.
+inline std::string format_ncnn_backend_label_with_precision(const std::string& prefix,
+                                                            const ncnn::Net& net) {
+    std::string label = format_ncnn_backend_label(prefix, net);
+    if (net.opt.use_vulkan_compute) {
+        label += ncnn_net_uses_fp16(net) ? " fp16" : " fp32";
+    }
+    return label;
+}
+
 // Validate a bounded EmbeddedModelData descriptor using explicit param_size (no strnlen):
 // - param_data must be non-null and 0 < param_size < kMaxNcnnParamMemBytes
 // - bin_data must be non-null, bin_size > 0, and 4-byte aligned (ncnn zero-copy weight reference)
@@ -147,23 +168,24 @@ inline bool validate_ncnn_embedded_model(const EmbeddedModelData& model,
 // Validate memory buffer preconditions before passing to ncnn::DataReaderFromMemory:
 // - param_mem must be non-null, non-empty, and NUL-terminated within kMaxNcnnParamMemBytes
 // - bin_mem must be non-null, non-empty, and 4-byte aligned (ncnn zero-copy weight reference)
+// `out_param_len` receives the param text length and is untouched on failure.
 inline bool validate_ncnn_memory_buffers(const char* param_mem,
                                          const unsigned char* bin_mem,
                                          size_t bin_size,
                                          size_t& out_param_len,
                                          const char* label,
                                          std::string& err) {
-    if (!param_mem || !bin_mem || bin_size == 0) {
-        err = std::string("Invalid embedded ") + label + " memory buffer";
-        return false;
-    }
-    if ((reinterpret_cast<uintptr_t>(bin_mem) % 4) != 0) {
-        err = std::string("Embedded ") + label + " weight buffer must be 4-byte aligned";
-        return false;
-    }
-    const size_t param_len = ::strnlen(param_mem, kMaxNcnnParamMemBytes);
-    if (param_len == 0 || param_len >= kMaxNcnnParamMemBytes) {
-        err = std::string("Embedded ") + label + " param buffer is empty or exceeds size limit";
+    // A missing terminator shows up as param_len == kMaxNcnnParamMemBytes, which the
+    // shared size check rejects.
+    const size_t param_len = param_mem ? ::strnlen(param_mem, kMaxNcnnParamMemBytes) : 0;
+    const EmbeddedModelData model{
+        nullptr,
+        reinterpret_cast<const unsigned char*>(param_mem),
+        param_len,
+        bin_mem,
+        bin_size,
+    };
+    if (!validate_ncnn_embedded_model(model, label, err)) {
         return false;
     }
     out_param_len = param_len;
@@ -270,6 +292,16 @@ inline bool load_ncnn_net_memory(ncnn::Net& net,
     return true;
 }
 
+// Load a validated embedded model (see validate_ncnn_embedded_model).
+inline bool load_ncnn_net_memory(ncnn::Net& net,
+                                 const EmbeddedModelData& model,
+                                 const char* label,
+                                 std::string& err) {
+    return load_ncnn_net_memory(net,
+                                reinterpret_cast<const char*>(model.param_data), model.param_size,
+                                model.bin_data, model.bin_size, label, err);
+}
+
 struct NcnnNetLoadConfig {
     const char* component_label = "ncnn model";
     std::string_view model_name;
@@ -278,6 +310,14 @@ struct NcnnNetLoadConfig {
     int gpu_index = -1;   // explicit ncnn Vulkan device index (--gpu); -1 = ncnn default device
     bool use_fp16 = true; // fp16 packed/storage for this net (--fp32 turns it off)
 };
+
+// `model_name` is referenced, not copied: it must outlive the returned config.
+inline NcnnNetLoadConfig make_ncnn_load_config(const char* component_label,
+                                               std::string_view model_name,
+                                               const InferenceOptions& options) {
+    return {component_label, model_name, options.use_vulkan, options.cpu_threads,
+            options.gpu_index, options.fp16};
+}
 
 // Attempt loading using resolved backend; if Vulkan loading fails, clear all nets and retry once on CPU.
 // On final failure, clear all nets before returning false.
@@ -412,106 +452,115 @@ struct VkAllocatorsGuard {
 };
 #endif
 
+#if NCNN_VULKAN
+// Vulkan path of extract_ncnn_outputs(): every extraction and download is recorded into
+// one ncnn::VkCompute, so the GPU is waited for once instead of once per output.
+inline bool extract_ncnn_outputs_vulkan(const ncnn::Net& net,
+                                        const char* input_name,
+                                        const ncnn::Mat& in,
+                                        std::span<const NcnnOutputSlot> slots) {
+    const ncnn::VulkanDevice* vkdev = net.vulkan_device();
+    // Declare allocators first so GPU Mats, VkCompute, and Extractor are destroyed before reclaim.
+    VkAllocatorsGuard allocs(vkdev);
+    if (!allocs.blob || !allocs.staging) {
+        return false;
+    }
+
+    ncnn::Extractor ex = net.create_extractor();
+    ex.set_blob_vkallocator(allocs.blob);
+    ex.set_workspace_vkallocator(allocs.blob);
+    ex.set_staging_vkallocator(allocs.staging);
+
+    if (ex.input(input_name, in) != 0) {
+        return false;
+    }
+
+    ncnn::VkCompute cmd(vkdev);
+    ncnn::Option opt_dl = net.opt;
+    opt_dl.blob_vkallocator = allocs.blob;
+    opt_dl.workspace_vkallocator = allocs.blob;
+    opt_dl.staging_vkallocator = allocs.staging;
+    opt_dl.use_packing_layout = false;
+
+    // What happened to one requested output while recording.
+    struct SlotState {
+        ncnn::VkMat gpu_out;
+        bool extracted = false;  // ex.extract() succeeded
+        bool downloaded = false; // a GPU download into the destination Mat was recorded
+    };
+    // No heap allocation per frame for the usual handful of outputs.
+    constexpr size_t kInlineSlots = 16;
+    const size_t count = slots.size();
+    SlotState inline_states[kInlineSlots];
+    std::vector<SlotState> heap_states;
+    SlotState* states = inline_states;
+    if (count > kInlineSlots) {
+        heap_states.resize(count);
+        states = heap_states.data();
+    }
+    bool has_gpu_download = false;
+
+    for (size_t i = 0; i < count; ++i) {
+        const NcnnOutputSlot& slot = slots[i];
+        SlotState& state = states[i];
+        if (!slot.name || !slot.dst) {
+            if (slot.required) return false;
+            continue;
+        }
+        if (ex.extract(slot.name, state.gpu_out, cmd) != 0) {
+            if (slot.required) return false;
+            continue;
+        }
+        state.extracted = true;
+        if (!state.gpu_out.empty()) {
+            cmd.record_download(state.gpu_out, *slot.dst, opt_dl);
+            state.downloaded = true;
+            has_gpu_download = true;
+        }
+    }
+
+    if (has_gpu_download || cmd.pending_dispatch_total() > 0) {
+        if (cmd.submit_and_wait() != 0) {
+            return false;
+        }
+    }
+
+    for (size_t i = 0; i < count; ++i) {
+        const NcnnOutputSlot& slot = slots[i];
+        const SlotState& state = states[i];
+        if (!state.extracted) continue;
+        if (!state.downloaded) {
+            // Producer layer ran on CPU and already populated host blob_mats.
+            if (ex.extract(slot.name, *slot.dst) != 0 && slot.required) {
+                return false;
+            }
+        } else if (!slot.dst->empty() && slot.dst->elempack != 1) {
+            ncnn::Mat unpacked;
+            ncnn::convert_packing(*slot.dst, unpacked, 1, opt_dl);
+            *slot.dst = unpacked;
+        }
+        if (slot.required && slot.dst->empty()) {
+            return false;
+        }
+    }
+    return true;
+}
+#endif
+
 // Extract one or more output blobs from an ncnn::Net.
 // When Vulkan compute is active, batches all extractions and downloads into a single
 // ncnn::VkCompute submission (one submit_and_wait() instead of N round-trips).
 inline bool extract_ncnn_outputs(const ncnn::Net& net,
                                  const char* input_name,
                                  const ncnn::Mat& in,
-                                 const NcnnOutputSlot* slots,
-                                 size_t count) {
-    if (!input_name || in.empty() || !slots || count == 0) {
+                                 std::span<const NcnnOutputSlot> slots) {
+    if (!input_name || in.empty() || slots.empty()) {
         return false;
     }
 
 #if NCNN_VULKAN
     if (net.opt.use_vulkan_compute && net.vulkan_device() != nullptr) {
-        const ncnn::VulkanDevice* vkdev = net.vulkan_device();
-        // Declare allocators first so GPU Mats, VkCompute, and Extractor are destroyed before reclaim.
-        VkAllocatorsGuard allocs(vkdev);
-        if (!allocs.blob || !allocs.staging) {
-            return false;
-        }
-
-        ncnn::Extractor ex = net.create_extractor();
-        ex.set_blob_vkallocator(allocs.blob);
-        ex.set_workspace_vkallocator(allocs.blob);
-        ex.set_staging_vkallocator(allocs.staging);
-
-        if (ex.input(input_name, in) != 0) {
-            return false;
-        }
-
-        ncnn::VkCompute cmd(vkdev);
-        ncnn::Option opt_dl = net.opt;
-        opt_dl.blob_vkallocator = allocs.blob;
-        opt_dl.workspace_vkallocator = allocs.blob;
-        opt_dl.staging_vkallocator = allocs.staging;
-        opt_dl.use_packing_layout = false;
-
-        constexpr size_t kInlineSlots = 16;
-        ncnn::VkMat gpu_outs_inline[kInlineSlots];
-        uint8_t extract_ok_inline[kInlineSlots] = {};
-        uint8_t downloaded_inline[kInlineSlots] = {};
-
-        std::vector<ncnn::VkMat> gpu_outs_heap;
-        std::vector<uint8_t> extract_ok_heap;
-        std::vector<uint8_t> downloaded_heap;
-
-        ncnn::VkMat* gpu_outs = gpu_outs_inline;
-        uint8_t* extract_ok = extract_ok_inline;
-        uint8_t* downloaded_from_gpu = downloaded_inline;
-        if (count > kInlineSlots) {
-            gpu_outs_heap.resize(count);
-            extract_ok_heap.assign(count, 0);
-            downloaded_heap.assign(count, 0);
-            gpu_outs = gpu_outs_heap.data();
-            extract_ok = extract_ok_heap.data();
-            downloaded_from_gpu = downloaded_heap.data();
-        }
-        bool has_gpu_download = false;
-
-        for (size_t i = 0; i < count; ++i) {
-            if (!slots[i].name || !slots[i].dst) {
-                if (slots[i].required) return false;
-                continue;
-            }
-            const int ret = ex.extract(slots[i].name, gpu_outs[i], cmd);
-            if (ret != 0) {
-                if (slots[i].required) return false;
-                continue;
-            }
-            extract_ok[i] = 1;
-            if (!gpu_outs[i].empty()) {
-                cmd.record_download(gpu_outs[i], *slots[i].dst, opt_dl);
-                downloaded_from_gpu[i] = 1;
-                has_gpu_download = true;
-            }
-        }
-
-        if (has_gpu_download || cmd.pending_dispatch_total() > 0) {
-            if (cmd.submit_and_wait() != 0) {
-                return false;
-            }
-        }
-
-        for (size_t i = 0; i < count; ++i) {
-            if (!extract_ok[i]) continue;
-            if (!downloaded_from_gpu[i]) {
-                // Producer layer ran on CPU and already populated host blob_mats.
-                if (ex.extract(slots[i].name, *slots[i].dst) != 0 && slots[i].required) {
-                    return false;
-                }
-            } else if (!slots[i].dst->empty() && slots[i].dst->elempack != 1) {
-                ncnn::Mat unpacked;
-                ncnn::convert_packing(*slots[i].dst, unpacked, 1, opt_dl);
-                *slots[i].dst = unpacked;
-            }
-            if (slots[i].required && slots[i].dst->empty()) {
-                return false;
-            }
-        }
-        return true;
+        return extract_ncnn_outputs_vulkan(net, input_name, in, slots);
     }
 #endif
 
@@ -519,13 +568,12 @@ inline bool extract_ncnn_outputs(const ncnn::Net& net,
     if (ex.input(input_name, in) != 0) {
         return false;
     }
-    for (size_t i = 0; i < count; ++i) {
-        if (!slots[i].name || !slots[i].dst) {
-            if (slots[i].required) return false;
+    for (const NcnnOutputSlot& slot : slots) {
+        if (!slot.name || !slot.dst) {
+            if (slot.required) return false;
             continue;
         }
-        if ((ex.extract(slots[i].name, *slots[i].dst) != 0 || slots[i].dst->empty()) &&
-            slots[i].required) {
+        if ((ex.extract(slot.name, *slot.dst) != 0 || slot.dst->empty()) && slot.required) {
             return false;
         }
     }

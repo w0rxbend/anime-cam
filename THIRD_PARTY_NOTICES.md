@@ -27,8 +27,10 @@ time; neither is distributed with anime-cam.
 
 | Component | Licence | Text |
 |---|---|---|
-| DCT-Net stylizer weights (`dctnet_*`, ten models) and the blend mask `dctnet_alpha_288.gray`: [menyifang/DCT-Net](https://github.com/menyifang/DCT-Net) (Men et al., SIGGRAPH 2022), published by DAMO Academy on ModelScope | Apache-2.0 | `licenses/Apache-2.0.txt` |
+| DCT-Net stylizer weights (`dctnet_*`, six models) and the blend mask `dctnet_alpha_288.gray`: [menyifang/DCT-Net](https://github.com/menyifang/DCT-Net) (Men et al., SIGGRAPH 2022), published by DAMO Academy on ModelScope | Apache-2.0 | `licenses/Apache-2.0.txt` |
 | `face_paint_512_v2` weights (style `paint`): [bryandlee/animegan2-pytorch](https://github.com/bryandlee/animegan2-pytorch), Copyright (c) 2021 Bryan Lee | MIT | `licenses/animegan2-pytorch-LICENSE.txt` |
+| Longpipe matting weights (`matting_large`, the person matte behind `--backdrop`): [sb2702/longpipe](https://github.com/sb2702/longpipe), Copyright (c) 2026 Sam Bhattacharyya | MIT | `licenses/longpipe-WEIGHTS_LICENSE.txt` |
+| PP-HumanSeg weights (`pphumanseg`, the person mask behind `--backdrop` on the CPU): [PaddleSeg](https://github.com/PaddlePaddle/PaddleSeg/tree/release/2.9/contrib/PP-HumanSeg), PaddlePaddle authors, ONNX from [OpenCV Zoo](https://github.com/opencv/opencv_zoo/tree/main/models/human_segmentation_pphumanseg) | Apache-2.0 | `licenses/Apache-2.0.txt` |
 | SCRFD face detector weights (`scrfd_2.5g_kps`): [InsightFace](https://github.com/deepinsight/insightface/tree/master/detection/scrfd), ncnn files from [nihui/ncnn-android-scrfd](https://github.com/nihui/ncnn-android-scrfd) | InsightFace model zoo terms: **non-commercial research purposes only** | https://github.com/deepinsight/insightface/blob/master/model_zoo/README.md |
 
 ### DCT-Net (Apache-2.0, section 4)
@@ -41,6 +43,18 @@ time; neither is distributed with anime-cam.
 - Upstream ships no `NOTICE` file (neither the GitHub repository nor the ModelScope model
   repositories), so there are no additional attribution notices to reproduce.
 
+### Longpipe matting weights (MIT)
+
+The file is modified: the upstream ONNX export `large/matting_landscape.onnx` was simplified and
+converted to the ncnn format with half-float kernels by `tools/convert/convert_matting.py`. The
+copyright and permission notice travels with every release as
+`licenses/longpipe-WEIGHTS_LICENSE.txt` (a verbatim copy of the repository's `WEIGHTS_LICENSE`).
+
+### PP-HumanSeg (Apache-2.0, section 4)
+
+The file is modified: the ONNX model published by OpenCV Zoo was converted to the ncnn format. The
+Apache License 2.0 text is the one already distributed for DCT-Net.
+
 ### SCRFD / InsightFace
 
 The InsightFace code is MIT, but the pretrained models are not. The InsightFace model zoo states
@@ -49,19 +63,10 @@ in every anime-cam binary and is needed by every face style, so a stock anime-ca
 be used commercially. Commercial use needs either a licence from InsightFace or a build with a
 different face detector.
 
-## Not distributed: AnimeGANv3 Ghibli weights
-
-The optional `ghibli` style uses AnimeGANv3 large Ghibli_c1 from
-[TachibanaYoshino/AnimeGANv3](https://github.com/TachibanaYoshino/AnimeGANv3), whose licence
-allows non-commercial use only
-(https://github.com/TachibanaYoshino/AnimeGANv3#scroll-license). These weights are **not** in the
-repository, **not** embedded in the binary and **not** part of any release artifact. A user who
-wants the style runs `tools/convert/fetch_ghibli.sh`, which downloads them from the author's
-GitHub release after showing the licence, and thereby accepts those terms personally.
-
 ## Provenance of the licence texts
 
 The ncnn and glslang texts were copied from the ncnn commit pinned in `CMakeLists.txt`
 (`ANIMECAM_NCNN_COMMIT`, with its glslang submodule), the libjpeg-turbo texts from a libjpeg-turbo
-installation, and `Apache-2.0.txt` from the SPDX licence list. Update them when the pinned
+installation, `longpipe-WEIGHTS_LICENSE.txt` from the main branch of the Longpipe repository, and
+`Apache-2.0.txt` from the SPDX licence list. Update them when the pinned
 versions change. Provenance and checksums of the model files are in `models/README.md`.
