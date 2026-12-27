@@ -1,10 +1,25 @@
+# Build and packaging output
 build/
 build-*/
 dist/
 third_party/
+
+# Python tooling (tools/convert)
 __pycache__/
 .venv/
+
+# Pictures are ignored by default so that camera snapshots and --out results
+# (anime-cam-out.jpg) are never committed by accident.
 *.jpg
 *.png
 !models/test.jpg
 !packaging/anime-cam.png
+!docs/images/*.jpg
+!docs/images/*.png
+
+# Editors and OS
+.idea/
+.vscode/
+*.swp
+*~
+.DS_Store

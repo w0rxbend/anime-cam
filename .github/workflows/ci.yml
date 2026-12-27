@@ -1,0 +1,90 @@
+name: CI
+
+# Every push to main and every pull request: build, test, sanitizers and a full
+# packaging dry run, with the same steps a release uses (build.yml).
+# Documentation-only changes are skipped.
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - "**.md"
+      - "docs/**"
+      - "LICENSE"
+      - ".github/ISSUE_TEMPLATE/**"
+  pull_request:
+    paths-ignore:
+      - "**.md"
+      - "docs/**"
+      - "LICENSE"
+      - ".github/ISSUE_TEMPLATE/**"
+
+permissions:
+  contents: read
+
+# A newer push to a pull request cancels the run of the older one. Runs on main
+# are never cancelled, so every commit there gets a result (arm64 included).
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  lint:
+    name: Lint workflows and scripts
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    env:
+      ACTIONLINT_VERSION: "1.7.12"
+      # SHA-256 of actionlint_<version>_linux_amd64.tar.gz from the rhysd/actionlint release.
+      ACTIONLINT_SHA256: 8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Download pinned actionlint
+        run: |
+          TARBALL="actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz"
+          curl -fsSL --proto '=https' --tlsv1.2 --retry 3 --connect-timeout 20 --max-time 300 \
+            -o "${RUNNER_TEMP}/${TARBALL}" \
+            "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/${TARBALL}"
+          echo "${ACTIONLINT_SHA256}  ${RUNNER_TEMP}/${TARBALL}" | sha256sum -c -
+          mkdir -p "${RUNNER_TEMP}/actionlint"
+          tar -xzf "${RUNNER_TEMP}/${TARBALL}" -C "${RUNNER_TEMP}/actionlint" actionlint
+          "${RUNNER_TEMP}/actionlint/actionlint" -version
+
+      - name: Lint workflows (actionlint, with shellcheck on run scripts)
+        run: |
+          shellcheck --version
+          "${RUNNER_TEMP}/actionlint/actionlint" -color
+
+      - name: Lint packaging script
+        run: |
+          bash -n scripts/package.sh
+          shellcheck scripts/package.sh
+
+  # Release build, full ctest, packaging dry run with every release audit and
+  # smoke test, plus ASan+UBSan and TSan, as three parallel jobs.
+  amd64:
+    name: Build
+    permissions:
+      contents: read
+    uses: ./.github/workflows/build.yml
+    with:
+      arch: amd64
+      runner: ubuntu-22.04
+
+  # arm64 runs on pushes to main only: pull requests get the amd64 result
+  # sooner, and an arm64-only failure still shows up before a tag is cut.
+  arm64:
+    name: Build
+    if: github.event_name == 'push'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/build.yml
+    with:
+      arch: arm64
+      runner: ubuntu-22.04-arm

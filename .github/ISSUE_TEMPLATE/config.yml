@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Troubleshooting guide
+    url: https://github.com/w0rxbend/anime-cam/blob/main/docs/troubleshooting.md
+    about: Black picture, no GPU, camera busy, OBS shows nothing - check here before opening an issue.
+  - name: Report a security vulnerability
+    url: https://github.com/w0rxbend/anime-cam/security/advisories/new
+    about: Please report security problems privately, not in a public issue.

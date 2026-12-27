@@ -1,0 +1,39 @@
+name: Feature request
+description: Suggest a new option, style, backdrop or output
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What are you trying to do
+      description: The situation or setup this would help with, not the solution yet.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed change
+      description: How it could look from the outside, for example a command-line flag, a URL parameter or an HTTP route.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives and workarounds
+      description: What you do today, or other ways this could be solved.
+    validations:
+      required: false
+  - type: textarea
+    id: models
+    attributes:
+      label: Model weights (new styles only)
+      description: Link to the upstream weights and their licence. Weights that may not be redistributed cannot be bundled.
+    validations:
+      required: false
+  - type: checkboxes
+    id: help
+    attributes:
+      label: Contribution
+      options:
+        - label: I would like to work on this myself
+          required: false

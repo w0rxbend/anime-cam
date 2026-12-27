@@ -1,0 +1,465 @@
+name: Build
+
+# Reusable build job, called by ci.yml and release.yml so that both run exactly
+# the same steps. One matrix leg per task:
+#   package  Release build, full ctest, scripts/package.sh (ELF audits, AppImage,
+#            tarball, .deb, checksums), standalone and AppImage verification,
+#            clean-container smoke tests, artifact upload as dist-linux-<arch>
+#   asan     ASan+UBSan build and full ctest
+#   tsan     TSan build and the ctest label tsan_safe
+
+on:
+  workflow_call:
+    inputs:
+      arch:
+        description: "Target architecture: amd64 or arm64"
+        required: true
+        type: string
+      runner:
+        description: "Runner label matching the architecture (ubuntu-22.04 or ubuntu-22.04-arm)"
+        required: true
+        type: string
+      version:
+        description: "Version to stamp into the binary and package names; empty: project VERSION from CMakeLists.txt"
+        required: false
+        type: string
+        default: ""
+      tasks:
+        description: "JSON array of tasks to run: package, asan, tsan"
+        required: false
+        type: string
+        default: '["package", "asan", "tsan"]'
+      artifact-retention-days:
+        description: "Retention of the dist-linux-<arch> artifact, in days"
+        required: false
+        type: number
+        default: 7
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: linux-${{ inputs.arch }} / ${{ matrix.task }}
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        task: ${{ fromJSON(inputs.tasks) }}
+
+    env:
+      CCACHE_COMPRESS: 1
+      CCACHE_MAXSIZE: 1G
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Configure ccache environment
+        env:
+          CCACHE_DIR_PATH: ${{ runner.temp }}/ccache
+          CCACHE_BASEDIR_PATH: ${{ github.workspace }}
+        run: |
+          printf 'CCACHE_DIR=%s\n' "${CCACHE_DIR_PATH}" >> "${GITHUB_ENV}"
+          printf 'CCACHE_BASEDIR=%s\n' "${CCACHE_BASEDIR_PATH}" >> "${GITHUB_ENV}"
+
+      - name: Install build & packaging dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential \
+            g++-12 \
+            cmake \
+            ninja-build \
+            pkg-config \
+            libturbojpeg0-dev \
+            ccache \
+            dpkg-dev \
+            squashfs-tools \
+            curl \
+            file \
+            shellcheck \
+            git \
+            ca-certificates
+
+      - name: Resolve pinned ncnn commit from CMakeLists.txt
+        id: ncnn-pin
+        run: |
+          NCNN_COMMIT="$(awk '/^set\(ANIMECAM_NCNN_COMMIT / { sub(/\).*$/, "", $2); print $2; exit }' CMakeLists.txt)"
+          if [[ ! "${NCNN_COMMIT}" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "ERROR: Could not parse a full 40-hex ANIMECAM_NCNN_COMMIT from CMakeLists.txt (got '${NCNN_COMMIT}')" >&2
+            exit 1
+          fi
+          echo "Pinned ncnn commit: ${NCNN_COMMIT}"
+          echo "commit=${NCNN_COMMIT}" >> "${GITHUB_OUTPUT}"
+
+      - name: Cache ncnn source (pinned commit + glslang submodule)
+        id: cache-ncnn
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: third_party/ncnn
+          key: ncnn-git-${{ steps.ncnn-pin.outputs.commit }}
+
+      - name: Fetch ncnn source if not cached
+        if: steps.cache-ncnn.outputs.cache-hit != 'true'
+        env:
+          NCNN_COMMIT: ${{ steps.ncnn-pin.outputs.commit }}
+        run: |
+          NCNN_REPO="https://github.com/Tencent/ncnn.git"
+          TMP_DIR=""
+          trap 'rm -rf -- ${TMP_DIR:+"${TMP_DIR}"}' EXIT
+          mkdir -p third_party
+          TMP_DIR="$(mktemp -d "third_party/.ncnn-git.XXXXXX")"
+          git -C "${TMP_DIR}" init -q
+          git -C "${TMP_DIR}" remote add origin "${NCNN_REPO}"
+          git -C "${TMP_DIR}" -c protocol.version=2 fetch -q --depth 1 origin "${NCNN_COMMIT}"
+          git -C "${TMP_DIR}" -c advice.detachedHead=false checkout -q --detach FETCH_HEAD
+          ACTUAL_COMMIT="$(git -C "${TMP_DIR}" rev-parse HEAD)"
+          if [[ "${ACTUAL_COMMIT}" != "${NCNN_COMMIT}" ]]; then
+            echo "ERROR: Fetched ncnn commit '${ACTUAL_COMMIT}' does not match pinned '${NCNN_COMMIT}'" >&2
+            exit 1
+          fi
+          # Only glslang is needed (NCNN_SYSTEM_GLSLANG=OFF); pybind11 is unused (NCNN_PYTHON=OFF).
+          git -C "${TMP_DIR}" submodule update --init --depth 1 glslang
+          if [[ ! -f "${TMP_DIR}/glslang/CMakeLists.txt" ]]; then
+            echo "ERROR: ncnn glslang submodule checkout is incomplete" >&2
+            exit 1
+          fi
+          chmod 0755 -- "${TMP_DIR}"
+          rm -rf -- third_party/ncnn
+          mv -- "${TMP_DIR}" third_party/ncnn
+          TMP_DIR=""
+
+      - name: Verify ncnn checkout matches the pinned commit
+        env:
+          NCNN_COMMIT: ${{ steps.ncnn-pin.outputs.commit }}
+        run: |
+          ACTUAL_COMMIT="$(git -C third_party/ncnn rev-parse HEAD)"
+          echo "third_party/ncnn HEAD: ${ACTUAL_COMMIT}"
+          [[ "${ACTUAL_COMMIT}" == "${NCNN_COMMIT}" ]]
+          test -f third_party/ncnn/glslang/CMakeLists.txt
+
+      - name: Cache ccache (${{ inputs.arch }}, ${{ matrix.task }})
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ runner.temp }}/ccache
+          key: ccache-v2-${{ inputs.arch }}-${{ matrix.task }}-${{ hashFiles('CMakeLists.txt', 'cmake/**', 'src/**', 'tests/**', 'models/SHA256SUMS') }}
+          restore-keys: |
+            ccache-v2-${{ inputs.arch }}-${{ matrix.task }}-
+            ccache-v1-${{ inputs.arch }}-
+
+      - name: Validate packaging script syntax
+        if: matrix.task == 'package'
+        run: |
+          bash -n scripts/package.sh
+          shellcheck scripts/package.sh
+
+      - name: Build, test, and package self-contained artifacts
+        if: matrix.task == 'package'
+        env:
+          TARGET_ARCH: ${{ inputs.arch }}
+          # Built on Ubuntu 22.04: the binary must not need a newer glibc than its 2.35.
+          GLIBC_CEILING: "2.35"
+          # A release without the AppImage is not a release: fail instead of skipping it.
+          ANIMECAM_REQUIRE_APPIMAGE: "1"
+          VERSION: ${{ inputs.version }}
+          CMAKE_C_COMPILER_LAUNCHER: ccache
+          CMAKE_CXX_COMPILER_LAUNCHER: ccache
+        run: |
+          # Empty: scripts/package.sh takes the project VERSION from CMakeLists.txt.
+          # The script validates the format either way.
+          if [[ -n "${VERSION}" ]]; then
+            export ANIMECAM_VERSION="${VERSION}"
+          fi
+          # Commit time: stamps the files inside the AppImage and the .deb.
+          SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
+          export SOURCE_DATE_EPOCH
+          bash ./scripts/package.sh
+          ccache -s || true
+
+      - name: Run ASan+UBSan unit tests
+        if: matrix.task == 'asan'
+        env:
+          CMAKE_C_COMPILER_LAUNCHER: ccache
+          CMAKE_CXX_COMPILER_LAUNCHER: ccache
+        run: |
+          cmake -S . -B build-asan -G Ninja \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DANIMECAM_SANITIZERS=ON \
+            -DANIMECAM_EMBED_MODELS=ON \
+            -DANIMECAM_STATIC_TURBOJPEG=ON
+          JOBS="$(nproc)"
+          cmake --build build-asan -j"${JOBS}"
+          ctest --test-dir build-asan --output-on-failure --no-tests=error
+
+      - name: Run TSan unit tests (tsan_safe)
+        if: matrix.task == 'tsan'
+        env:
+          CMAKE_C_COMPILER_LAUNCHER: ccache
+          CMAKE_CXX_COMPILER_LAUNCHER: ccache
+        run: |
+          # GCC 12 ships libtsan2, avoiding GCC 11 libtsan0's glibc 2.35 pthread_mutex_unlock interception bug on Ubuntu 22.04.
+          cmake -S . -B build-tsan -G Ninja \
+            -DCMAKE_C_COMPILER=gcc-12 \
+            -DCMAKE_CXX_COMPILER=g++-12 \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DANIMECAM_TSAN=ON \
+            -DANIMECAM_EMBED_MODELS=OFF \
+            -DANIMECAM_STATIC_TURBOJPEG=ON
+          JOBS="$(nproc)"
+          cmake --build build-tsan -j"${JOBS}" --target tsan_safe_tests
+          setarch "$(uname -m)" -R ctest --test-dir build-tsan -L tsan_safe --output-on-failure --no-tests=error
+
+      - name: Verify standalone binary from empty directory (zero external files)
+        if: matrix.task == 'package'
+        env:
+          ARCH: ${{ inputs.arch }}
+        run: |
+          BIN="${GITHUB_WORKSPACE}/dist/anime-cam-linux-${ARCH}"
+          EMPTY_DIR="$(mktemp -d -- "${RUNNER_TEMP:-/tmp}/anime-cam-isolated-${ARCH}.XXXXXX")"
+          trap 'rm -rf -- "${EMPTY_DIR}"' EXIT
+          cp -- "${BIN}" "${EMPTY_DIR}/anime-cam"
+          chmod 0755 -- "${EMPTY_DIR}/anime-cam"
+
+          echo "--- Binary metadata ---"
+          file "${EMPTY_DIR}/anime-cam"
+          ls -lh "${EMPTY_DIR}/anime-cam"
+
+          echo "--- Shared libraries (ldd) ---"
+          ldd "${EMPTY_DIR}/anime-cam"
+
+          echo "--- Max GLIBC symbol versions ---"
+          LC_ALL=C readelf --version-info "${EMPTY_DIR}/anime-cam" | grep -oE 'GLIBC_[0-9.]+' | sort -Vu | tail -n 5
+
+          echo "--- Non-executable GNU_STACK hardening check ---"
+          STACK_FLAGS="$(LC_ALL=C readelf -W -l "${EMPTY_DIR}/anime-cam" | awk '$1 == "GNU_STACK" { print $7 }')"
+          echo "GNU_STACK flags: ${STACK_FLAGS}"
+          if [[ "${STACK_FLAGS}" != "RW" ]]; then
+            echo "ERROR: Expected non-executable GNU_STACK flags 'RW', got '${STACK_FLAGS}'!" >&2
+            exit 1
+          fi
+
+          echo "--- Headless CLI & embedded model inference tests (isolated CWD) ---"
+          VER_OUT="$(cd "${EMPTY_DIR}" && env -u DISPLAY -u WAYLAND_DISPLAY ./anime-cam --version)"
+          echo "${VER_OUT}"
+          [[ "${VER_OUT}" == "anime-cam "*" (self-contained, "*" embedded models)" ]]
+
+          HELP_OUT="$(cd "${EMPTY_DIR}" && env -u DISPLAY -u WAYLAND_DISPLAY ./anime-cam --help)"
+          printf '%s\n' "${HELP_OUT}" | sed -n '1,6p'
+
+          STYLES_OUT="$(cd "${EMPTY_DIR}" && env -u DISPLAY -u WAYLAND_DISPLAY ./anime-cam --list-styles)"
+          printf '%s\n' "${STYLES_OUT}"
+          for style in 3d handdrawn sketch artstyle illustration paint; do
+            if ! grep -Eq "^  ${style} " <<< "${STYLES_OUT}"; then
+              echo "ERROR: --list-styles does not list style '${style}'" >&2
+              exit 1
+            fi
+          done
+          if grep -q 'embedded: no' <<< "${STYLES_OUT}"; then
+            echo "ERROR: --list-styles reports a style whose models are not embedded" >&2
+            exit 1
+          fi
+          if ! grep -Eq '^  artstyle .*\(default\)$' <<< "${STYLES_OUT}"; then
+            echo "ERROR: --list-styles does not mark artstyle as the default style" >&2
+            exit 1
+          fi
+          grep -Fq 'Regions (--region): face (default), eyes' <<< "${STYLES_OUT}"
+
+          BACKDROPS_OUT="$(cd "${EMPTY_DIR}" && env -u DISPLAY -u WAYLAND_DISPLAY ./anime-cam --list-backdrops)"
+          printf '%s\n' "${BACKDROPS_OUT}"
+          for backdrop in off blur aurora sunset sakura starfield speedlines bokeh sky; do
+            if ! grep -Eq "^  ${backdrop} " <<< "${BACKDROPS_OUT}"; then
+              echo "ERROR: --list-backdrops does not list '${backdrop}'" >&2
+              exit 1
+            fi
+          done
+          for stem in matting_large pphumanseg; do
+            if ! grep -Fq "${stem} (embedded: yes)" <<< "${BACKDROPS_OUT}"; then
+              echo "ERROR: person-mask model '${stem}' is not embedded in the binary" >&2
+              exit 1
+            fi
+          done
+
+          (cd "${EMPTY_DIR}" && env -u DISPLAY -u WAYLAND_DISPLAY ./anime-cam --list-devices)
+
+          # One-shot stylization on CPU (runners have no Vulkan device) using only embedded models:
+          # the default style (artstyle, DCT-Net head model run twice), handdrawn (separate head and
+          # background models), paint (AnimeGANv2) and the eyes-only region.
+          check_image() {
+            local name="$1" expect="$2"
+            shift 2
+            local out_jpg="${EMPTY_DIR}/out-${name}.jpg" summary size
+            summary="$(cd "${EMPTY_DIR}" && env -u DISPLAY -u WAYLAND_DISPLAY ./anime-cam --cpu "$@" --image "${GITHUB_WORKSPACE}/models/test.jpg" --out "${out_jpg}" 2>&1)"
+            printf '%s\n' "${summary}"
+            size="$(stat -c %s -- "${out_jpg}")"
+            if (( size < 20000 )); then
+              echo "ERROR: --image wrote only ${size} bytes to '${out_jpg}'" >&2
+              exit 1
+            fi
+            grep -q 'JPEG image data' <<< "$(file -- "${out_jpg}")"
+            grep -Fq -- "${expect}" <<< "${summary}"
+          }
+          check_image default "style artstyle, faces 1, region face"
+          check_image handdrawn "style handdrawn, faces 1, region face" --style handdrawn
+          check_image paint "style paint, faces 1, region face" --style paint
+          check_image eyes "style 3d, faces 1, region eyes" --style 3d --region eyes
+          # Virtual background and face smoothing with both embedded person-mask networks
+          # (auto takes pphumanseg on the CPU), with and without a style.
+          check_image backdrop "style off, backdrop sakura, smoothed faces 1" --no-stylize --backdrop sakura --beauty 0.5
+          check_image backdrop-styled "background stylized, backdrop blur" --style 3d --backdrop blur
+          check_image backdrop-matting "style off, backdrop #204060" --no-stylize --backdrop '#204060' --matting-model matting_large
+          if (cd "${EMPTY_DIR}" && env -u DISPLAY -u WAYLAND_DISPLAY ./anime-cam --cpu --quiet --no-stylize --backdrop no-such-backdrop --image "${GITHUB_WORKSPACE}/models/test.jpg" --out "${EMPTY_DIR}/out-bad-backdrop.jpg") 2> "${EMPTY_DIR}/backdrop.err"; then
+            echo "ERROR: an unknown --backdrop was accepted" >&2
+            exit 1
+          fi
+          grep -Fq "unknown backdrop 'no-such-backdrop'" "${EMPTY_DIR}/backdrop.err"
+
+          echo "--- Verify AppImage (unpacked run: no FUSE needed) ---"
+          APPIMAGE="${GITHUB_WORKSPACE}/dist/anime-cam-linux-${ARCH}.AppImage"
+          test -x "${APPIMAGE}"
+          file "${APPIMAGE}"
+          ls -lh "${APPIMAGE}"
+          case "${ARCH}" in
+            amd64) APPIMAGE_MACHINE="Advanced Micro Devices X86-64" ;;
+            arm64) APPIMAGE_MACHINE="AArch64" ;;
+            *) echo "ERROR: Unsupported ARCH '${ARCH}'" >&2; exit 1 ;;
+          esac
+          APPIMAGE_ELF_HEADER="$(LC_ALL=C readelf -h "${APPIMAGE}")"
+          grep -Eq "Machine:[[:space:]]+${APPIMAGE_MACHINE}\$" <<< "${APPIMAGE_ELF_HEADER}"
+          [[ "$(od -An -tx1 -j8 -N3 "${APPIMAGE}" | tr -d '[:space:]')" == "414902" ]]
+          "${APPIMAGE}" --appimage-version
+          APPIMAGE_TMP="${EMPTY_DIR}/appimage-tmp"
+          mkdir -p -- "${EMPTY_DIR}/appimage" "${APPIMAGE_TMP}"
+          APPIMAGE_VER="$(cd "${EMPTY_DIR}" && env -u DISPLAY -u WAYLAND_DISPLAY TMPDIR="${APPIMAGE_TMP}" "${APPIMAGE}" --appimage-extract-and-run --version)"
+          echo "${APPIMAGE_VER}"
+          [[ "${APPIMAGE_VER}" == "${VER_OUT}" ]]
+          # Arguments and the working directory must pass through: relative paths
+          # resolve against the caller's directory, not the unpacked AppDir.
+          cp -- "${GITHUB_WORKSPACE}/models/test.jpg" "${EMPTY_DIR}/appimage/in.jpg"
+          APPIMAGE_SUMMARY="$(cd "${EMPTY_DIR}/appimage" && env -u DISPLAY -u WAYLAND_DISPLAY TMPDIR="${APPIMAGE_TMP}" APPIMAGE_EXTRACT_AND_RUN=1 "${APPIMAGE}" --cpu --image in.jpg --out out.jpg 2>&1)"
+          printf '%s\n' "${APPIMAGE_SUMMARY}"
+          grep -Fq "style artstyle, faces 1, region face" <<< "${APPIMAGE_SUMMARY}"
+          grep -q 'JPEG image data' <<< "$(file -- "${EMPTY_DIR}/appimage/out.jpg")"
+          (( $(stat -c %s -- "${EMPTY_DIR}/appimage/out.jpg") >= 20000 ))
+          (cd "${EMPTY_DIR}/appimage" && "${APPIMAGE}" --appimage-extract > /dev/null)
+          APPDIR="${EMPTY_DIR}/appimage/squashfs-root"
+          [[ "$(readlink -- "${APPDIR}/AppRun")" == "usr/bin/anime-cam" ]]
+          cmp -- "${APPDIR}/usr/bin/anime-cam" "${BIN}"
+          for member in anime-cam.desktop anime-cam.png .DirIcon \
+                        usr/share/applications/anime-cam.desktop \
+                        usr/share/icons/hicolor/256x256/apps/anime-cam.png \
+                        usr/share/metainfo/io.github.w0rxbend.animecam.appdata.xml \
+                        usr/share/doc/anime-cam/LICENSE \
+                        usr/share/doc/anime-cam/THIRD-PARTY-NOTICES.txt; do
+            if [[ ! -s "${APPDIR}/${member}" ]]; then
+              echo "ERROR: AppImage is missing '${member}'" >&2
+              exit 1
+            fi
+          done
+          grep -Fxq 'Terminal=true' "${APPDIR}/anime-cam.desktop"
+          grep -Fq 'Longpipe Model Weights License' "${APPDIR}/usr/share/doc/anime-cam/THIRD-PARTY-NOTICES.txt"
+
+          echo "--- Verify .tar.gz and .deb packages ---"
+          TAR_LIST="$(tar -tzf "${GITHUB_WORKSPACE}/dist/anime-cam-linux-${ARCH}.tar.gz")"
+          printf '%s\n' "${TAR_LIST}"
+          for member in anime-cam LICENSE README.txt THIRD-PARTY-NOTICES.txt; do
+            if ! grep -Fxq "anime-cam-linux-${ARCH}/${member}" <<< "${TAR_LIST}"; then
+              echo "ERROR: tarball is missing '${member}'" >&2
+              exit 1
+            fi
+          done
+          shopt -s nullglob
+          DEB_FILES=("${GITHUB_WORKSPACE}/dist/anime-cam_"*"_${ARCH}.deb")
+          shopt -u nullglob
+          if (( ${#DEB_FILES[@]} != 1 )); then
+            echo "ERROR: Expected exactly 1 .deb package for ARCH=${ARCH}, found ${#DEB_FILES[@]}" >&2
+            if (( ${#DEB_FILES[@]} > 0 )); then
+              printf '  - %s\n' "${DEB_FILES[@]}" >&2
+            fi
+            exit 1
+          fi
+          DEB_FILE="${DEB_FILES[0]}"
+          dpkg-deb --info "${DEB_FILE}"
+          dpkg-deb --contents "${DEB_FILE}"
+          DEB_COPYRIGHT="$(dpkg-deb --fsys-tarfile "${DEB_FILE}" | tar -xO ./usr/share/doc/anime-cam/copyright)"
+          grep -Fq 'Longpipe Model Weights License' <<< "${DEB_COPYRIGHT}"
+
+          echo "--- Verify per-architecture SHA-256 checksums ---"
+          (cd "${GITHUB_WORKSPACE}/dist" && sha256sum -c "SHA256SUMS-${ARCH}.txt")
+
+          {
+            echo "### Build Summary — \`linux-${ARCH}\`"
+            echo "- **Version**: \`${VER_OUT}\`"
+            echo "- **Binary Size**: \`$(du -h "${BIN}" | awk '{print $1}')\`"
+            echo "- **AppImage Size**: \`$(du -h "${APPIMAGE}" | awk '{print $1}')\`"
+            echo "- **Archive Size**: \`$(du -h "${GITHUB_WORKSPACE}/dist/anime-cam-linux-${ARCH}.tar.gz" | awk '{print $1}')\`"
+            echo "- **Debian Package**: \`$(basename "${DEB_FILE}")\` (\`$(du -h "${DEB_FILE}" | awk '{print $1}')\`)"
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+      - name: Smoke-test artifacts in clean distribution containers
+        if: matrix.task == 'package'
+        env:
+          ARCH: ${{ inputs.arch }}
+        run: |
+          # Stock images with nothing installed: the binary may only need glibc.
+          IMAGES=(ubuntu:22.04 ubuntu:24.04 debian:12 fedora:latest)
+          if [[ "${ARCH}" == "amd64" ]]; then
+            IMAGES+=(archlinux:latest)  # no arm64 image
+          fi
+          shopt -s nullglob
+          DEB_FILES=("${GITHUB_WORKSPACE}/dist/anime-cam_"*"_${ARCH}.deb")
+          shopt -u nullglob
+          (( ${#DEB_FILES[@]} == 1 ))
+          DEB_NAME="$(basename -- "${DEB_FILES[0]}")"
+          for image in "${IMAGES[@]}"; do
+            echo "::group::${image}"
+            docker run --rm --network none \
+              -e ARCH="${ARCH}" -e DEB_NAME="${DEB_NAME}" \
+              -v "${GITHUB_WORKSPACE}/dist:/dist:ro" \
+              -v "${GITHUB_WORKSPACE}/models/test.jpg:/test.jpg:ro" \
+              "${image}" bash -euc '
+                is_jpeg() { [ "$(od -An -tx1 -N3 "$1" | tr -d " ")" = "ffd8ff" ] && [ "$(stat -c %s "$1")" -ge 20000 ]; }
+                bin="/dist/anime-cam-linux-${ARCH}"
+                "${bin}" --version
+                "${bin}" --list-styles | grep -E "^  artstyle .*\(default\)$"
+                "${bin}" --cpu --image /test.jpg --out /tmp/o.jpg
+                is_jpeg /tmp/o.jpg
+                mkdir /tmp/x && tar -xzf "${bin}.tar.gz" -C /tmp/x
+                "/tmp/x/anime-cam-linux-${ARCH}/anime-cam" --version
+                test -s "/tmp/x/anime-cam-linux-${ARCH}/THIRD-PARTY-NOTICES.txt"
+                # Containers have no FUSE: the AppImage unpacks itself to /tmp and runs from there.
+                "${bin}.AppImage" --appimage-extract-and-run --version
+                APPIMAGE_EXTRACT_AND_RUN=1 "${bin}.AppImage" --list-styles | grep -E "^  artstyle .*\(default\)$"
+                mkdir /tmp/a && cp /test.jpg /tmp/a/in.jpg
+                (cd /tmp/a && "${bin}.AppImage" --appimage-extract-and-run --cpu --image in.jpg --out o.jpg)
+                is_jpeg /tmp/a/o.jpg
+                if command -v dpkg >/dev/null 2>&1; then
+                  dpkg -i "/dist/${DEB_NAME}"
+                  [ "$(command -v anime-cam)" = /usr/bin/anime-cam ]
+                  anime-cam --version
+                  anime-cam --cpu --region eyes --image /test.jpg --out /tmp/e.jpg
+                  is_jpeg /tmp/e.jpg
+                  test -s /usr/share/doc/anime-cam/copyright
+                fi
+              '
+            echo "::endgroup::"
+          done
+
+      - name: Upload build artifacts (${{ inputs.arch }})
+        if: matrix.task == 'package'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: dist-linux-${{ inputs.arch }}
+          path: |
+            dist/anime-cam-linux-${{ inputs.arch }}
+            dist/anime-cam-linux-${{ inputs.arch }}.tar.gz
+            dist/anime-cam-linux-${{ inputs.arch }}.AppImage
+            dist/anime-cam_*_${{ inputs.arch }}.deb
+            dist/SHA256SUMS-${{ inputs.arch }}.txt
+          if-no-files-found: error
+          retention-days: ${{ inputs.artifact-retention-days }}

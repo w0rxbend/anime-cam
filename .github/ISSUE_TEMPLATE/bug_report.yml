@@ -1,0 +1,83 @@
+name: Bug report
+description: Something does not work as documented
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please check the [troubleshooting guide](https://github.com/w0rxbend/anime-cam/blob/main/docs/troubleshooting.md) first.
+
+        Do not attach pictures or recordings that show a face unless you are comfortable with them being public: everything posted in an issue is visible to everyone. A description, or a picture of an object, is usually enough.
+
+        Security problems are not reported here: see the [security policy](https://github.com/w0rxbend/anime-cam/blob/main/SECURITY.md).
+  - type: input
+    id: version
+    attributes:
+      label: anime-cam version
+      description: Output of `anime-cam --version`.
+      placeholder: anime-cam 0.2.1 (self-contained, 10 embedded models)
+    validations:
+      required: true
+  - type: dropdown
+    id: install
+    attributes:
+      label: Install method
+      options:
+        - AppImage
+        - tar.gz
+        - .deb
+        - Bare binary
+        - Built from source
+    validations:
+      required: true
+  - type: input
+    id: distro
+    attributes:
+      label: Distribution and architecture
+      description: Name and version of the distribution, and `uname -m`.
+      placeholder: Ubuntu 24.04, x86_64
+    validations:
+      required: true
+  - type: textarea
+    id: gpu
+    attributes:
+      label: GPU and driver
+      description: Output of `vulkaninfo --summary` (or "none" if you run with `--cpu`).
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: command
+    attributes:
+      label: Exact command
+      description: The full command line. If the problem involves OBS, also the Browser Source URL.
+      render: bash
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: What happened
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected
+    validations:
+      required: true
+  - type: textarea
+    id: log
+    attributes:
+      label: Log
+      description: Run the same command with `-v` added and paste the terminal output.
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: extra
+    attributes:
+      label: Anything else
+      description: Camera model, OBS version (native or Flatpak), whether it worked in an earlier release.
+    validations:
+      required: false

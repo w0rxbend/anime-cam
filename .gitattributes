@@ -1,0 +1,11 @@
+# Text files are stored and checked out with LF line endings.
+* text=auto eol=lf
+
+# Model weights and other binary assets: never converted, never diffed.
+*.bin binary
+*.gray binary
+*.jpg binary
+*.png binary
+
+# ncnn graph descriptions are written by the converters in tools/convert.
+models/*.ncnn.param linguist-generated

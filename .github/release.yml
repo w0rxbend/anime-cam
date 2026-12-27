@@ -1,36 +1,40 @@
+# Categories of the pull-request list that GitHub appends to a release
+# ("generate_release_notes" in .github/workflows/release.yml). The hand-written
+# part of the notes comes from CHANGELOG.md.
 changelog:
   exclude:
     labels:
       - ignore-for-release
     authors:
       - dependabot
+      - dependabot[bot]
   categories:
-    - title: "✨ New Features"
+    - title: New features
       labels:
         - feature
         - enhancement
-    - title: "🎨 Styles & Camera Page"
+    - title: Styles & camera page
       labels:
         - style
         - ui
         - web
-    - title: "🐛 Bug Fixes"
+    - title: Bug fixes
       labels:
         - bug
         - fix
-    - title: "⚡ Performance & AI Models"
+    - title: Performance & models
       labels:
         - performance
         - vision
-    - title: "📦 Build, Packaging & CI"
+    - title: Build, packaging & CI
       labels:
         - build
         - ci
         - release
-    - title: "📚 Documentation"
+    - title: Documentation
       labels:
         - documentation
         - docs
-    - title: "🔧 Other Changes"
+    - title: Other changes
       labels:
         - "*"
