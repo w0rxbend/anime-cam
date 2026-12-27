@@ -15,8 +15,9 @@ MJPEG stream or a virtual camera.
   face is redrawn by a small GAN and, for five of them, the rest of the picture too.
 - **Eyes-only mode** (`--region eyes`): only the eyes are redrawn and pasted, colour-matched, into
   the untouched camera picture.
-- **Virtual backdrops**: blur, a solid colour, a JPEG of your own, or one of seven animated
-  presets. The backdrop goes in before the style, so the style redraws it too.
+- **Virtual backdrops**: blur, a solid colour, a JPEG of your own, nine animated scenes, or six
+  motion-interactive scenes that leave trails, echoes, ripples, ink, fireflies or spirit flames
+  behind movement. The backdrop goes in before the style, so the style redraws it too.
 - **Face smoothing** (`--beauty`): evens out skin and leaves eyes, brows, lips, hair and beard
   sharp.
 - **OBS Browser Source** with one URL per style (`/camera/artstyle`, `/camera/3d`, ...) and every
@@ -132,7 +133,8 @@ Select one with `--style <name>`, `/camera/<name>` or the `s` key. Details and l
 |---|---|
 | `off` | the real background (default) |
 | `blur`, `blur:<0.1..4>` | the real room, blurred |
-| `aurora`, `sunset`, `sakura`, `starfield`, `speedlines`, `bokeh`, `sky` | animated presets, looping every 120 s |
+| `aurora`, `sunset`, `sakura`, `starfield`, `speedlines`, `bokeh`, `sky`, `neon`, `rain` | animated presets, looping every 120 s |
+| `trails`, `echo`, `ripples`, `ink`, `fireflies`, `aura` | motion-interactive presets that react to your movement (trails, silhouette echoes, water ripples, sumi-e ink, fireflies, rising aura) |
 | `#rrggbb`, `green`, `blue`, `black`, `white`, `gray` | one colour (in a URL the hex digits without the `#`: `backdrop=ff8800`) |
 | `<file.jpg>` | your own picture; command line only, never over HTTP |
 

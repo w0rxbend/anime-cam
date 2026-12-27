@@ -127,8 +127,9 @@ void print_backdrops() {
     std::cout << "Virtual backgrounds (--backdrop <what>, or POST /api/control?backdrop=<what>):\n";
     for (const acam::BackdropInfo& b : acam::backdrop_registry()) {
         const std::string name = b.kind == acam::BackdropKind::None ? "off" : std::string(b.name);
-        std::printf("  %-13s %s%s%s\n", name.c_str(), std::string(b.description).c_str(),
-                    b.animated ? " (animated)" : "", b.kind == acam::BackdropKind::None ? " (default)" : "");
+        const char* tag = b.interactive ? " (animated, interactive)" : (b.animated ? " (animated)" : "");
+        std::printf("  %-13s %s%s%s\n", name.c_str(), std::string(b.description).c_str(), tag,
+                    b.kind == acam::BackdropKind::None ? " (default)" : "");
     }
     std::cout << "  blur:<n>      Blur with a strength of 0.1 (light) .. 4 (very strong); blur = blur:1\n"
               << "  #rrggbb       One solid colour; also green, blue, black, white, gray\n"

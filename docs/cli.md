@@ -66,7 +66,7 @@ too; both also work with `--no-stylize`.
 | `off` | keep the real background (default) |
 | `blur[:n]` | the real room, blurred (`n` = 0.1..4, default 1) |
 | `#rrggbb` | one colour; also `green`, `blue`, `black`, `white`, `gray`. Quote the `#` in a shell: `--backdrop '#204060'` |
-| `<preset>` | animated: `aurora`, `sunset`, `sakura`, `starfield`, `speedlines`, `bokeh`, `sky` |
+| `<preset>` | animated: `aurora`, `sunset`, `sakura`, `starfield`, `speedlines`, `bokeh`, `sky`, `neon`, `rain`; interactive (react to movement): `trails`, `echo`, `ripples`, `ink`, `fireflies`, `aura` |
 | `<file.jpg>` | a picture, scaled to cover the frame (command line only, never over HTTP) |
 
 `--backdrop` is not the same as `--background`: `--backdrop` replaces what is behind you,

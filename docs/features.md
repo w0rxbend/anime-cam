@@ -119,7 +119,8 @@ camera -> mirror -> person matte (GPU) -> person over the backdrop -> skin smoot
 |---|---|
 | `off` | keep the real background (default) |
 | `blur`, `blur:<0.1..4>` | the real room, blurred; the person is kept out of the blur so no halo forms. `blur` is `blur:1` |
-| `aurora`, `sunset`, `sakura`, `starfield`, `speedlines`, `bokeh`, `sky` | animated scenes made of large soft shapes and few colours, so that a style pass does not make them flicker; they loop every 120 s |
+| `aurora`, `sunset`, `sakura`, `starfield`, `speedlines`, `bokeh`, `sky`, `neon`, `rain` | animated scenes made of large soft shapes and few colours, so that a style pass does not make them flicker; they loop every 120 s |
+| `trails`, `echo`, `ripples`, `ink`, `fireflies`, `aura` | motion-interactive animated scenes that track changes in the person mask across live frames and leave traces behind your movement (base scene loops every 120 s) |
 | `#rrggbb`, `#rgb`, `green`, `blue`, `black`, `white`, `gray` | one colour (`backdrop=rrggbb`, without the `#`, in a URL) |
 | `<file.jpg>` | a JPEG picture, centre-cropped to cover the frame. Command line only: the HTTP API never takes a file name, it can only switch back to this picture with `backdrop=image` |
 
@@ -136,6 +137,14 @@ The animated presets, rendered without a style and with nobody in the frame:
 | `speedlines` | anime action burst: radial speed lines around the centre |
 | `bokeh` | dark evening backdrop with large drifting discs of light |
 | `sky` | summer sky with big drifting cumulus clouds over green hills |
+| `neon` | synthwave sunset with a sliced sun, mountains and a scrolling neon grid |
+| `rain` | rainy night city with warm streetlight bokeh and falling rain streaks |
+| `trails` | *(interactive)* neon ribbons that glow and shift cyan -> magenta -> violet behind movement |
+| `echo` | *(interactive)* vibrant multi-colour anime silhouette afterimages trailing behind movement |
+| `ripples` | *(interactive)* moonlit water with 2D physical ripples radiating from movement |
+| `ink` | *(interactive)* dark sumi-e ink and subtle vermilion wash blooming on warm paper |
+| `fireflies` | *(interactive)* twilight forest where movement scatters and spawns glowing fireflies |
+| `aura` | *(interactive)* anime spirit flames rising around your outline, flaring gold on movement |
 
 `--backdrop-time <s>` picks the moment of an animated backdrop that `--image` draws (0..86400 s,
 default 0).

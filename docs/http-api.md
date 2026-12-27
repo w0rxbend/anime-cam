@@ -46,7 +46,7 @@ is left out keeps its current value.
 | `mirror` | `0` or `1` |
 | `background` | `stylized` or `original` |
 | `region` | `face` or `eyes` |
-| `backdrop` | `off` (or `none`), `blur`, `blur:<0.1..4>`, a preset name (`aurora`, `sunset`, `sakura`, `starfield`, `speedlines`, `bokeh`, `sky`), a colour name (`green`, `blue`, `black`, `white`, `gray`), a hex colour as `rrggbb` / `rgb` (or `%23rrggbb`: a literal `#` cannot travel in a query), or `image` (the picture given with `--backdrop <file>`) |
+| `backdrop` | `off` (or `none`), `blur`, `blur:<0.1..4>`, a preset name (`aurora`, `sunset`, `sakura`, `starfield`, `speedlines`, `bokeh`, `sky`, `neon`, `rain`, `trails`, `echo`, `ripples`, `ink`, `fireflies`, `aura`), a colour name (`green`, `blue`, `black`, `white`, `gray`), a hex colour as `rrggbb` / `rgb` (or `%23rrggbb`: a literal `#` cannot travel in a query), or `image` (the picture given with `--backdrop <file>`) |
 | `beauty` | `0`..`1` |
 | `beauty_detail` | `0`..`1` |
 

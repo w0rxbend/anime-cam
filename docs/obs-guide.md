@@ -69,7 +69,7 @@ names and values; the last three belong to the page.
 | `strength` | `0`..`1` | How much of the style is blended over the camera picture (values outside are clamped) |
 | `stylize` | `1`, `0` | Style on, or off (camera picture with backdrop and smoothing only) |
 | `background` | `stylized`, `original` | Whether the style also redraws what is behind you |
-| `backdrop` | `none` (or `off`), `blur`, `blur:<0.1..4>`, `aurora`, `sunset`, `sakura`, `starfield`, `speedlines`, `bokeh`, `sky`, `green`, `blue`, `black`, `white`, `gray`, a hex colour **without the `#`** (`ff8800` or `f80`), `image` | What replaces your room. `image` re-selects the picture given with `--backdrop <file>` on the command line; a file can never be named in a URL |
+| `backdrop` | `none` (or `off`), `blur`, `blur:<0.1..4>`, `aurora`, `sunset`, `sakura`, `starfield`, `speedlines`, `bokeh`, `sky`, `neon`, `rain`, `trails`, `echo`, `ripples`, `ink`, `fireflies`, `aura`, `green`, `blue`, `black`, `white`, `gray`, a hex colour **without the `#`** (`ff8800` or `f80`), `image` | What replaces your room. `image` re-selects the picture given with `--backdrop <file>` on the command line; a file can never be named in a URL |
 | `beauty` | `0`..`1` | Face smoothing, `0` is off |
 | `beauty_detail` | `0`..`1` | Share of the finest skin texture that is kept; lower is smoother |
 | `mirror` | `1`, `0` | Flip the picture in the pipeline: every viewer, `/video` and the virtual camera see it. Same switch as `--mirror` and the `m` key |

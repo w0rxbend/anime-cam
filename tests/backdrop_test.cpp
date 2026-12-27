@@ -92,11 +92,19 @@ void test_registry() {
         CHECK(info.animated == (info.kind == BackdropKind::Animated));
         animated_count += info.animated ? 1 : 0;
     }
-    for (const char* required :
-         {"none", "blur", "aurora", "sunset", "sakura", "starfield", "speedlines", "bokeh"}) {
+    for (const char* required : {"none", "blur", "aurora", "sunset", "sakura", "starfield", "speedlines", "bokeh",
+                                 "sky", "neon", "rain", "trails", "echo", "ripples", "ink", "fireflies", "aura"}) {
         CHECK(find_backdrop(required) != nullptr);
     }
-    CHECK(animated_count >= 6);
+    int interactive_count = 0;
+    for (const BackdropInfo& info : reg) {
+        if (info.interactive) {
+            CHECK(info.animated);
+            ++interactive_count;
+        }
+    }
+    CHECK(animated_count >= 15);
+    CHECK(interactive_count >= 6);
     CHECK(find_backdrop("Aurora") == nullptr); // exact, lower-case lookup
     CHECK(find_backdrop("") == nullptr);
     const std::string all = backdrop_names();
@@ -284,8 +292,13 @@ void test_bounds() {
     std::vector<uint8_t> mask(static_cast<size_t>(8) * 5, 128);
     const MaskView mv{mask.data(), 8, 5, 8};
     const std::vector<uint8_t> image = solid(9, 9, {10, 200, 30});
-    for (const char* name :
-         {"blur", "#204060", "room.jpg", "aurora", "sunset", "sakura", "starfield", "speedlines", "bokeh", "sky"}) {
+    std::vector<std::string> names = {"blur", "#204060", "room.jpg"};
+    for (const BackdropInfo& info : backdrop_registry()) {
+        if (info.animated) {
+            names.emplace_back(info.name);
+        }
+    }
+    for (const std::string& name : names) {
         BackdropSpec spec;
         CHECK(parse_backdrop(name, spec, err));
         BackdropPainter painter(spec, 1);
@@ -333,9 +346,13 @@ void test_tiny_sizes() {
     std::string err;
     const std::vector<uint8_t> image = solid(3, 2, {10, 200, 30});
     const std::pair<int, int> sizes[] = {{1, 1}, {2, 1}, {1, 2}, {1, 7}, {9, 1}, {3, 3}, {17, 5}, {5, 33}};
-    for (const char* name :
-         {"blur", "blur:4", "#204060", "room.jpg", "aurora", "sunset", "sakura", "starfield", "speedlines", "bokeh",
-          "sky"}) {
+    std::vector<std::string> names = {"blur", "blur:4", "#204060", "room.jpg"};
+    for (const BackdropInfo& info : backdrop_registry()) {
+        if (info.animated) {
+            names.emplace_back(info.name);
+        }
+    }
+    for (const std::string& name : names) {
         BackdropSpec spec;
         CHECK(parse_backdrop(name, spec, err));
         BackdropPainter painter(spec, 5);
@@ -753,6 +770,101 @@ void test_invalid_arguments() {
     CHECK(all_color(render(c, w, h, 0.0), {5, 6, 7}));
 }
 
+void test_interactive_motion() {
+    constexpr int w = 160;
+    constexpr int h = 90;
+    constexpr int mw = 80;
+    constexpr int mh = 45;
+    const std::vector<uint8_t> person = solid(w, h, {210, 175, 145});
+
+    // Builds a circular silhouette mask centred at (cx, cy) in mask pixels.
+    const auto circle_mask = [&](int cx, int cy, int r) {
+        std::vector<uint8_t> m(static_cast<size_t>(mw) * static_cast<size_t>(mh), 0);
+        for (int y = 0; y < mh; ++y) {
+            for (int x = 0; x < mw; ++x) {
+                const int dx = x - cx;
+                const int dy = y - cy;
+                if (dx * dx + dy * dy <= r * r) {
+                    m[static_cast<size_t>(y) * mw + static_cast<size_t>(x)] = 255;
+                }
+            }
+        }
+        return m;
+    };
+
+    const auto mean_diff_box = [&](const std::vector<uint8_t>& a, const std::vector<uint8_t>& b,
+                                   int x0, int y0, int x1, int y1) {
+        double sum = 0.0;
+        size_t count = 0;
+        for (int y = y0; y < y1; ++y) {
+            for (int x = x0; x < x1; ++x) {
+                const uint8_t* pa = px(a, w, x, y);
+                const uint8_t* pb = px(b, w, x, y);
+                sum += std::abs(static_cast<int>(pa[0]) - static_cast<int>(pb[0])) +
+                       std::abs(static_cast<int>(pa[1]) - static_cast<int>(pb[1])) +
+                       std::abs(static_cast<int>(pa[2]) - static_cast<int>(pb[2]));
+                count += 3;
+            }
+        }
+        return count > 0 ? sum / static_cast<double>(count) : 0.0;
+    };
+
+    for (const BackdropInfo& info : backdrop_registry()) {
+        if (!info.interactive) {
+            continue;
+        }
+        const BackdropSpec spec = animated(info.preset);
+        BackdropPainter moving(spec, 5);
+        BackdropPainter moving_mt(spec, 5);
+        BackdropPainter still(spec, 5);
+        std::vector<uint8_t> out_move(person.size(), kGuard);
+        std::vector<uint8_t> out_move_mt(person.size(), kGuard);
+        std::vector<uint8_t> out_still(person.size(), kGuard);
+
+        // Move a silhouette steadily from left (x = 22) to right (x = 58) at 30 FPS.
+        const std::vector<uint8_t> mask_end = circle_mask(58, 22, 11);
+        double t = 1.0;
+        for (int step = 0; step < 12; ++step) {
+            const int cx = 22 + (step * 36) / 11;
+            const std::vector<uint8_t> m = circle_mask(cx, 22, 11);
+            const MaskView mv{m.data(), mw, mh, mw};
+            const MaskView mv_still{mask_end.data(), mw, mh, mw};
+            CHECK(moving.composite(out_move.data(), w * 3, person.data(), w * 3, w, h, mv, t, {}, 1));
+            CHECK(moving_mt.composite(out_move_mt.data(), w * 3, person.data(), w * 3, w, h, mv, t, {}, 4));
+            CHECK(out_move == out_move_mt); // thread-count independent
+            CHECK(still.composite(out_still.data(), w * 3, person.data(), w * 3, w, h, mv_still, t, {}, 1));
+            t += 1.0 / 30.0;
+        }
+
+        // The vacated path on the left/centre (frame x in [24..100], y in [14..76])
+        // must show a clear trace compared to a stationary silhouette at the end position.
+        const double trace_diff = mean_diff_box(out_move, out_still, 24, 14, 100, 76);
+        CHECK(trace_diff > 4.0);
+
+        // Hold still for several seconds: the trace decays smoothly.
+        const MaskView mv_hold{mask_end.data(), mw, mh, mw};
+        for (int step = 0; step < 180; ++step) {
+            CHECK(moving.composite(out_move.data(), w * 3, person.data(), w * 3, w, h, mv_hold, t, {}, 1));
+            CHECK(still.composite(out_still.data(), w * 3, person.data(), w * 3, w, h, mv_hold, t, {}, 1));
+            t += 1.0 / 30.0;
+        }
+        const double decayed_diff = mean_diff_box(out_move, out_still, 24, 14, 100, 76);
+        CHECK(decayed_diff < trace_diff * 0.5 + 2.0);
+
+        // reset_interaction() clears accumulated motion state immediately.
+        moving.reset_interaction();
+        still.reset_interaction();
+        CHECK(moving.composite(out_move.data(), w * 3, person.data(), w * 3, w, h, mv_hold, t, {}, 1));
+        CHECK(still.composite(out_still.data(), w * 3, person.data(), w * 3, w, h, mv_hold, t, {}, 1));
+        CHECK(out_move == out_still);
+
+        // Backward time jump and non-finite timestamp reset cleanly without failing.
+        CHECK(moving.composite(out_move.data(), w * 3, person.data(), w * 3, w, h, mv_hold, 0.5, {}, 2));
+        CHECK(moving.composite(out_move.data(), w * 3, person.data(), w * 3, w, h, mv_hold,
+                               std::numeric_limits<double>::quiet_NaN(), {}, 2));
+    }
+}
+
 } // namespace
 
 int main() {
@@ -768,5 +880,6 @@ int main() {
     test_blur();
     test_image();
     test_invalid_arguments();
+    test_interactive_motion();
     return 0;
 }

@@ -49,24 +49,49 @@ bool valid_mask(const MaskView& m) {
 // ------------------------------------------------------------- registry ----
 
 constexpr BackdropInfo kRegistry[] = {
-    {"none", "None", "Keep the real background", BackdropKind::None, BackdropPreset::Aurora, false},
+    {"none", "None", "Keep the real background", BackdropKind::None, BackdropPreset::Aurora, false, false},
     {"blur", "Blur", "The real room, strongly blurred", BackdropKind::Blur, BackdropPreset::Aurora,
-     false},
+     false, false},
     {"aurora", "Aurora", "Night sky with slowly flowing green and violet aurora curtains",
-     BackdropKind::Animated, BackdropPreset::Aurora, true},
+     BackdropKind::Animated, BackdropPreset::Aurora, true, false},
     {"sunset", "Sunset", "Evening sky over the sea with a low sun and drifting clouds",
-     BackdropKind::Animated, BackdropPreset::Sunset, true},
+     BackdropKind::Animated, BackdropPreset::Sunset, true, false},
     {"sakura", "Sakura", "Soft pink sky, cherry blossom and slowly falling petals",
-     BackdropKind::Animated, BackdropPreset::Sakura, true},
+     BackdropKind::Animated, BackdropPreset::Sakura, true, false},
     {"starfield", "Starfield", "Deep night sky with twinkling stars drifting in parallax",
-     BackdropKind::Animated, BackdropPreset::Starfield, true},
+     BackdropKind::Animated, BackdropPreset::Starfield, true, false},
     {"speedlines", "Speed lines", "Anime action burst: radial speed lines around the centre",
-     BackdropKind::Animated, BackdropPreset::Speedlines, true},
+     BackdropKind::Animated, BackdropPreset::Speedlines, true, false},
     {"bokeh", "Bokeh", "Dark evening backdrop with large drifting discs of light",
-     BackdropKind::Animated, BackdropPreset::Bokeh, true},
+     BackdropKind::Animated, BackdropPreset::Bokeh, true, false},
     {"sky", "Sky", "Summer sky with big drifting cumulus clouds over green hills",
-     BackdropKind::Animated, BackdropPreset::Sky, true},
+     BackdropKind::Animated, BackdropPreset::Sky, true, false},
+    {"neon", "Neon", "Synthwave sunset with a sliced sun, mountains and a scrolling neon grid",
+     BackdropKind::Animated, BackdropPreset::Neon, true, false},
+    {"rain", "Rain", "Rainy night city with warm streetlight bokeh and falling rain streaks",
+     BackdropKind::Animated, BackdropPreset::Rain, true, false},
+    {"trails", "Neon trails", "Motion-reactive neon ribbons that glow and shift colour behind movement",
+     BackdropKind::Animated, BackdropPreset::Trails, true, true},
+    {"echo", "Afterimage", "Motion-reactive anime silhouette echoes trailing behind movement",
+     BackdropKind::Animated, BackdropPreset::Echo, true, true},
+    {"ripples", "Water ripples", "Motion-reactive moonlit water with expanding ripples from movement",
+     BackdropKind::Animated, BackdropPreset::Ripples, true, true},
+    {"ink", "Sumi-e ink", "Motion-reactive dark ink and vermilion wash blooming on warm paper",
+     BackdropKind::Animated, BackdropPreset::Ink, true, true},
+    {"fireflies", "Fireflies", "Motion-reactive twilight forest where movement scatters and spawns fireflies",
+     BackdropKind::Animated, BackdropPreset::Fireflies, true, true},
+    {"aura", "Spirit aura", "Motion-reactive anime energy flames rising around your outline",
+     BackdropKind::Animated, BackdropPreset::Aura, true, true},
 };
+
+bool is_interactive_preset(BackdropPreset preset) {
+    for (const BackdropInfo& info : kRegistry) {
+        if (info.kind == BackdropKind::Animated && info.preset == preset) {
+            return info.interactive;
+        }
+    }
+    return false;
+}
 
 struct NamedColor {
     std::string_view name;
@@ -125,6 +150,9 @@ struct V3 {
 
 inline V3 operator+(V3 a, V3 b) {
     return {a.r + b.r, a.g + b.g, a.b + b.b};
+}
+inline V3 operator-(V3 a, V3 b) {
+    return {a.r - b.r, a.g - b.g, a.b - b.b};
 }
 inline V3 operator*(V3 a, float s) {
     return {a.r * s, a.g * s, a.b * s};
@@ -259,15 +287,16 @@ struct NoiseTable {
 
 struct Sprite {
     enum class Type : uint8_t {
-        Disc,  // soft disc, screen-blended (p0 = edge softness 0..1, p1 = rim gain)
-        Star,  // round glow, additive (p0 = cross sparkle strength)
-        Petal, // rotated teardrop, alpha-blended (p0 = cos, p1 = sin, p2 = half width in px)
-        Puff,  // crisp disc, alpha-blended, cut off below the row p0 (flat cloud base)
+        Disc,   // soft disc, screen-blended (p0 = edge softness 0..1, p1 = rim gain)
+        Star,   // round glow, additive (p0 = cross sparkle strength)
+        Petal,  // rotated teardrop, alpha-blended (p0 = cos, p1 = sin, p2 = half width in px)
+        Puff,   // crisp disc, alpha-blended, cut off below the row p0 (flat cloud base)
+        Streak, // rotated soft line segment, additive (p0 = cos, p1 = sin, p2 = half thickness in px)
     };
     Type type = Type::Disc;
     float cx = 0.0f; // centre, pixels of the low-resolution canvas
     float cy = 0.0f;
-    float ext = 1.0f; // radius (Disc / Star) or half length (Petal), pixels
+    float ext = 1.0f; // radius (Disc / Star) or half length (Petal / Streak), pixels
     V3 col;
     float alpha = 1.0f;
     float p0 = 0.0f;
@@ -286,6 +315,678 @@ struct Wedge {
 constexpr int kWedgesA = 84; // dark lines
 constexpr int kWedgesB = 52; // white streaks
 
+// Lightweight per-frame motion simulation shared by the interactive presets.
+// Updated sequentially once per composite() call on a coarse grid (~160x90)
+// and read-only during parallel_for shading.
+struct MotionParticle {
+    float x = 0.0f;    // normalized 0..1
+    float y = 0.0f;    // normalized 0..1
+    float vx = 0.0f;   // normalized units / s
+    float vy = 0.0f;
+    float age = 0.0f;  // seconds
+    float life = 1.0f; // seconds
+    float size = 0.02f;
+    float phase = 0.0f;
+    uint8_t variant = 0;
+};
+
+struct MotionState {
+    static constexpr int kMaxSimHeight = 90;
+    static constexpr int kEchoSlots = 6;
+    static constexpr int kEchoLayers = kEchoSlots - 1;
+    static constexpr float kEchoInterval = 0.075f;
+    static constexpr size_t kMaxParticles = 140;
+
+    int w = 0;
+    int h = 0;
+    bool initialized = false;
+    bool has_time = false;
+    double last_t = 0.0;
+    float activity = 0.0f; // smoothed global motion energy, 0..1
+    float time_acc = 0.0f;
+    uint32_t seq = 0;
+
+    std::vector<float> cur_mask;
+    std::vector<float> prev_mask;
+    std::vector<float> enter;
+    std::vector<float> leave;
+    std::vector<float> motion;
+    std::vector<float> rim;
+    std::vector<float> dil_tmp;
+
+    // Two-channel advected/diffused field (Trails, Ink, Fireflies wake, Aura).
+    std::vector<float> field_a;
+    std::vector<float> field_b;
+    std::vector<float> field_tmp_a;
+    std::vector<float> field_tmp_b;
+
+    // 2D damped wave tank (Ripples).
+    std::vector<float> wave_cur;
+    std::vector<float> wave_prev;
+    std::vector<float> wave_next;
+    float drop_timer = 0.0f;
+
+    // Time-spaced silhouette ring buffer (Echo) + pre-blended RGBA grid for fast shading.
+    std::array<std::vector<float>, kEchoSlots> echo_ring;
+    std::vector<float> echo_rgba; // 4 floats per cell: premultiplied RGB + alpha
+    int echo_head = 0;
+    float echo_accum = 0.0f;
+
+    // Interactive particle pool (Fireflies, Aura sparks).
+    std::vector<MotionParticle> particles;
+
+    void reset() {
+        initialized = false;
+        has_time = false;
+        last_t = 0.0;
+        activity = 0.0f;
+        time_acc = 0.0f;
+        drop_timer = 0.0f;
+        echo_head = 0;
+        echo_accum = 0.0f;
+        particles.clear();
+        std::fill(cur_mask.begin(), cur_mask.end(), 0.0f);
+        std::fill(prev_mask.begin(), prev_mask.end(), 0.0f);
+        std::fill(enter.begin(), enter.end(), 0.0f);
+        std::fill(leave.begin(), leave.end(), 0.0f);
+        std::fill(motion.begin(), motion.end(), 0.0f);
+        std::fill(rim.begin(), rim.end(), 0.0f);
+        std::fill(field_a.begin(), field_a.end(), 0.0f);
+        std::fill(field_b.begin(), field_b.end(), 0.0f);
+        std::fill(wave_cur.begin(), wave_cur.end(), 0.0f);
+        std::fill(wave_prev.begin(), wave_prev.end(), 0.0f);
+        for (auto& slot : echo_ring) {
+            std::fill(slot.begin(), slot.end(), 0.0f);
+        }
+        std::fill(echo_rgba.begin(), echo_rgba.end(), 0.0f);
+    }
+
+    bool ready() const { return initialized && w > 0 && h > 0; }
+
+    // Bilinear sample of a w x h grid at normalized coordinates px, py in [0, 1].
+    float sample(const std::vector<float>& g, float px, float py) const {
+        if (g.empty() || w <= 0 || h <= 0) {
+            return 0.0f;
+        }
+        const float gx = std::clamp(px * static_cast<float>(w) - 0.5f, 0.0f, static_cast<float>(w - 1));
+        const float gy = std::clamp(py * static_cast<float>(h) - 0.5f, 0.0f, static_cast<float>(h - 1));
+        const int x0 = std::min(static_cast<int>(gx), w - 1);
+        const int y0 = std::min(static_cast<int>(gy), h - 1);
+        const int x1 = std::min(x0 + 1, w - 1);
+        const int y1 = std::min(y0 + 1, h - 1);
+        const float tx = gx - static_cast<float>(x0);
+        const float ty = gy - static_cast<float>(y0);
+        const size_t r0 = static_cast<size_t>(y0) * static_cast<size_t>(w);
+        const size_t r1 = static_cast<size_t>(y1) * static_cast<size_t>(w);
+        const float a = g[r0 + static_cast<size_t>(x0)] +
+                        (g[r0 + static_cast<size_t>(x1)] - g[r0 + static_cast<size_t>(x0)]) * tx;
+        const float b = g[r1 + static_cast<size_t>(x0)] +
+                        (g[r1 + static_cast<size_t>(x1)] - g[r1 + static_cast<size_t>(x0)]) * tx;
+        return a + (b - a) * ty;
+    }
+
+    // Bilinear sample of pre-blended RGBA echo grid (4 floats per cell).
+    void sample_echo_rgba(float px, float py, V3& out_rgb, float& out_a) const {
+        if (!ready() || echo_rgba.empty()) {
+            out_rgb = {};
+            out_a = 0.0f;
+            return;
+        }
+        const float gx = std::clamp(px * static_cast<float>(w) - 0.5f, 0.0f, static_cast<float>(w - 1));
+        const float gy = std::clamp(py * static_cast<float>(h) - 0.5f, 0.0f, static_cast<float>(h - 1));
+        const int x0 = std::min(static_cast<int>(gx), w - 1);
+        const int y0 = std::min(static_cast<int>(gy), h - 1);
+        const int x1 = std::min(x0 + 1, w - 1);
+        const int y1 = std::min(y0 + 1, h - 1);
+        const float tx = gx - static_cast<float>(x0);
+        const float ty = gy - static_cast<float>(y0);
+        const float* p00 = &echo_rgba[(static_cast<size_t>(y0) * static_cast<size_t>(w) + static_cast<size_t>(x0)) * 4];
+        const float* p10 = &echo_rgba[(static_cast<size_t>(y0) * static_cast<size_t>(w) + static_cast<size_t>(x1)) * 4];
+        const float* p01 = &echo_rgba[(static_cast<size_t>(y1) * static_cast<size_t>(w) + static_cast<size_t>(x0)) * 4];
+        const float* p11 = &echo_rgba[(static_cast<size_t>(y1) * static_cast<size_t>(w) + static_cast<size_t>(x1)) * 4];
+        float v[4];
+        for (int c = 0; c < 4; ++c) {
+            const float top = p00[c] + (p10[c] - p00[c]) * tx;
+            const float bot = p01[c] + (p11[c] - p01[c]) * tx;
+            v[c] = top + (bot - top) * ty;
+        }
+        out_rgb = {v[0], v[1], v[2]};
+        out_a = v[3];
+    }
+
+    void ensure_grid(int low_w, int low_h) {
+        const int nh = std::clamp(std::min(low_h, kMaxSimHeight), 1, kMaxSimHeight);
+        const int nw = std::clamp(static_cast<int>(std::lround(static_cast<double>(low_w) * nh / low_h)),
+                                  1, std::max(1, low_w));
+        if (nw == w && nh == h && cur_mask.size() == static_cast<size_t>(nw) * static_cast<size_t>(nh)) {
+            return;
+        }
+        w = nw;
+        h = nh;
+        const size_t n = static_cast<size_t>(w) * static_cast<size_t>(h);
+        cur_mask.assign(n, 0.0f);
+        prev_mask.assign(n, 0.0f);
+        enter.assign(n, 0.0f);
+        leave.assign(n, 0.0f);
+        motion.assign(n, 0.0f);
+        rim.assign(n, 0.0f);
+        dil_tmp.assign(n, 0.0f);
+        field_a.assign(n, 0.0f);
+        field_b.assign(n, 0.0f);
+        field_tmp_a.assign(n, 0.0f);
+        field_tmp_b.assign(n, 0.0f);
+        wave_cur.assign(n, 0.0f);
+        wave_prev.assign(n, 0.0f);
+        wave_next.assign(n, 0.0f);
+        for (auto& slot : echo_ring) {
+            slot.assign(n, 0.0f);
+        }
+        echo_rgba.assign(n * 4, 0.0f);
+        reset();
+    }
+
+    void downsample_mask(const MaskView& mask) {
+        for (int y = 0; y < h; ++y) {
+            const int my = std::clamp(
+                static_cast<int>((static_cast<double>(y) + 0.5) * mask.height / static_cast<double>(h)),
+                0, mask.height - 1);
+            const uint8_t* mrow = mask.data + static_cast<ptrdiff_t>(my) * mask.stride;
+            float* drow = cur_mask.data() + static_cast<size_t>(y) * static_cast<size_t>(w);
+            for (int x = 0; x < w; ++x) {
+                const int mx = std::clamp(
+                    static_cast<int>((static_cast<double>(x) + 0.5) * mask.width / static_cast<double>(w)),
+                    0, mask.width - 1);
+                drow[x] = static_cast<float>(mrow[mx]) * (1.0f / 255.0f);
+            }
+        }
+    }
+
+    void compute_rim() {
+        // Separable 5-tap max dilation gives a clean ~2-cell outer silhouette rim.
+        const int r = std::min(2, std::max(0, std::min(w, h) - 1));
+        for (int y = 0; y < h; ++y) {
+            const float* src = cur_mask.data() + static_cast<size_t>(y) * static_cast<size_t>(w);
+            float* dst = dil_tmp.data() + static_cast<size_t>(y) * static_cast<size_t>(w);
+            for (int x = 0; x < w; ++x) {
+                float m = src[x];
+                for (int k = -r; k <= r; ++k) {
+                    m = std::max(m, src[std::clamp(x + k, 0, w - 1)]);
+                }
+                dst[x] = m;
+            }
+        }
+        for (int y = 0; y < h; ++y) {
+            const size_t row = static_cast<size_t>(y) * static_cast<size_t>(w);
+            for (int x = 0; x < w; ++x) {
+                float m = dil_tmp[row + static_cast<size_t>(x)];
+                for (int k = -r; k <= r; ++k) {
+                    const int yy = std::clamp(y + k, 0, h - 1);
+                    m = std::max(m, dil_tmp[static_cast<size_t>(yy) * static_cast<size_t>(w) +
+                                            static_cast<size_t>(x)]);
+                }
+                rim[row + static_cast<size_t>(x)] = saturate((m - cur_mask[row + static_cast<size_t>(x)]) * 1.6f);
+            }
+        }
+    }
+
+    void advect_diffuse(std::vector<float>& a, std::vector<float>& b, float adv_x_cells, float adv_y_cells,
+                        float wave_x_cells, float diff, float decay_a, float decay_b, float age_shift_b) {
+        const size_t n = static_cast<size_t>(w) * static_cast<size_t>(h);
+        field_tmp_a.resize(n);
+        field_tmp_b.resize(n);
+        const float keep = 1.0f - diff;
+        for (int y = 0; y < h; ++y) {
+            const float wx = wave_x_cells != 0.0f
+                                 ? wave_x_cells * std::sin(static_cast<float>(y) * 0.32f + time_acc * 6.5f)
+                                 : 0.0f;
+            for (int x = 0; x < w; ++x) {
+                const float sx = std::clamp(static_cast<float>(x) + adv_x_cells + wx, 0.0f,
+                                            static_cast<float>(w - 1));
+                const float sy =
+                    std::clamp(static_cast<float>(y) + adv_y_cells, 0.0f, static_cast<float>(h - 1));
+                const int x0 = std::min(static_cast<int>(sx), w - 1);
+                const int y0 = std::min(static_cast<int>(sy), h - 1);
+                const int x1 = std::min(x0 + 1, w - 1);
+                const int y1 = std::min(y0 + 1, h - 1);
+                const float tx = sx - static_cast<float>(x0);
+                const float ty = sy - static_cast<float>(y0);
+                const size_t r0 = static_cast<size_t>(y0) * static_cast<size_t>(w);
+                const size_t r1 = static_cast<size_t>(y1) * static_cast<size_t>(w);
+                const auto bilerp = [&](const std::vector<float>& f) {
+                    const float top = f[r0 + static_cast<size_t>(x0)] +
+                                      (f[r0 + static_cast<size_t>(x1)] - f[r0 + static_cast<size_t>(x0)]) * tx;
+                    const float bot = f[r1 + static_cast<size_t>(x0)] +
+                                      (f[r1 + static_cast<size_t>(x1)] - f[r1 + static_cast<size_t>(x0)]) * tx;
+                    return top + (bot - top) * ty;
+                };
+                const size_t idx = static_cast<size_t>(y) * static_cast<size_t>(w) + static_cast<size_t>(x);
+                field_tmp_a[idx] = bilerp(a);
+                field_tmp_b[idx] = bilerp(b);
+            }
+        }
+        for (int y = 0; y < h; ++y) {
+            const int ym = std::max(0, y - 1);
+            const int yp = std::min(h - 1, y + 1);
+            const size_t r = static_cast<size_t>(y) * static_cast<size_t>(w);
+            const size_t rm = static_cast<size_t>(ym) * static_cast<size_t>(w);
+            const size_t rp = static_cast<size_t>(yp) * static_cast<size_t>(w);
+            for (int x = 0; x < w; ++x) {
+                const int xm = std::max(0, x - 1);
+                const int xp = std::min(w - 1, x + 1);
+                const size_t idx = r + static_cast<size_t>(x);
+                const float avg_a = 0.25f * (field_tmp_a[r + static_cast<size_t>(xm)] +
+                                             field_tmp_a[r + static_cast<size_t>(xp)] +
+                                             field_tmp_a[rm + static_cast<size_t>(x)] +
+                                             field_tmp_a[rp + static_cast<size_t>(x)]);
+                const float avg_b = 0.25f * (field_tmp_b[r + static_cast<size_t>(xm)] +
+                                             field_tmp_b[r + static_cast<size_t>(xp)] +
+                                             field_tmp_b[rm + static_cast<size_t>(x)] +
+                                             field_tmp_b[rp + static_cast<size_t>(x)]);
+                a[idx] = (field_tmp_a[idx] * keep + avg_a * diff) * decay_a;
+                const float nb = field_tmp_b[idx] * keep + avg_b * diff;
+                b[idx] = age_shift_b > 0.0f ? std::min(1.0f, nb + age_shift_b) : nb * decay_b;
+            }
+        }
+    }
+
+    void step_trails(float dt) {
+        if (dt > 0.0f) {
+            const float diff = std::min(0.28f, dt * 8.5f);
+            const float decay = std::exp(-dt / 1.15f);
+            advect_diffuse(field_a, field_b, 0.0f, 0.14f * static_cast<float>(h) * dt,
+                           0.025f * static_cast<float>(w) * dt, diff, decay, 1.0f, dt * 1.25f);
+        }
+        const size_t n = static_cast<size_t>(w) * static_cast<size_t>(h);
+        for (size_t i = 0; i < n; ++i) {
+            const float move_dep = leave[i] * 1.05f + enter[i] * 0.55f;
+            const float rim_dep = rim[i] * (0.14f + 0.28f * activity);
+            const float dep = dt > 0.0f ? (move_dep + rim_dep * std::min(1.0f, dt * 10.0f)) : rim_dep * 0.5f;
+            if (dep > 0.005f) {
+                field_a[i] = std::min(1.25f, field_a[i] + dep);
+                // Fresh movement resets the trail colour age toward bright white-cyan.
+                const float reset_w = saturate(move_dep * 1.45f + rim_dep * 0.25f);
+                field_b[i] *= (1.0f - reset_w);
+            }
+        }
+    }
+
+    void step_echo(float dt, bool first_frame) {
+        if (first_frame) {
+            for (auto& slot : echo_ring) {
+                slot = cur_mask;
+            }
+            echo_head = 0;
+            echo_accum = 0.0f;
+        } else {
+            echo_accum += dt;
+            int pushes = 0;
+            while (echo_accum >= kEchoInterval && pushes < kEchoSlots) {
+                echo_head = (echo_head + 1) % kEchoSlots;
+                echo_ring[static_cast<size_t>(echo_head)] = cur_mask;
+                echo_accum -= kEchoInterval;
+                ++pushes;
+            }
+            if (echo_accum >= kEchoInterval) {
+                echo_accum = 0.0f;
+            }
+        }
+        // Pre-blend the 5 interpolated echo layers once per frame on the coarse grid.
+        constexpr V3 kEchoCols[kEchoLayers] = {
+            {1.00f, 0.78f, 0.24f}, // newest (~75 ms): gold
+            {1.00f, 0.28f, 0.62f}, // ~150 ms: hot magenta
+            {0.12f, 0.90f, 0.92f}, // ~225 ms: electric cyan
+            {0.20f, 0.52f, 1.00f}, // ~300 ms: cobalt blue
+            {0.48f, 0.18f, 0.96f}, // oldest (~375 ms): deep violet
+        };
+        constexpr float kEchoAlphas[kEchoLayers] = {0.84f, 0.72f, 0.60f, 0.48f, 0.36f};
+        const float frac = saturate(echo_accum / kEchoInterval);
+        const size_t n = static_cast<size_t>(w) * static_cast<size_t>(h);
+        echo_rgba.resize(n * 4);
+        int idx_old[kEchoLayers];
+        int idx_new[kEchoLayers];
+        for (int k = 0; k < kEchoLayers; ++k) {
+            idx_old[k] = (echo_head - k - 1 + kEchoSlots * 2) % kEchoSlots;
+            idx_new[k] = (echo_head - k + kEchoSlots * 2) % kEchoSlots;
+        }
+        for (size_t i = 0; i < n; ++i) {
+            float cr = 0.0f;
+            float cg = 0.0f;
+            float cb = 0.0f;
+            float ca = 0.0f;
+            for (int k = kEchoLayers - 1; k >= 0; --k) {
+                const float a0 = echo_ring[static_cast<size_t>(idx_old[k])][i];
+                const float a1 = echo_ring[static_cast<size_t>(idx_new[k])][i];
+                const float em = a0 + (a1 - a0) * frac;
+                if (em > 0.08f) {
+                    const float fill = smoothstep(0.18f, 0.55f, em) * kEchoAlphas[k];
+                    const float edge = smoothstep(0.12f, 0.42f, em) * (1.0f - smoothstep(0.50f, 0.85f, em));
+                    const float er = kEchoCols[k].r + 0.22f * edge;
+                    const float eg = kEchoCols[k].g + 0.22f * edge;
+                    const float eb = kEchoCols[k].b + 0.22f * edge;
+                    const float inv = 1.0f - fill;
+                    cr = er * fill + cr * inv;
+                    cg = eg * fill + cg * inv;
+                    cb = eb * fill + cb * inv;
+                    ca = fill + ca * inv;
+                }
+            }
+            float* out = &echo_rgba[i * 4];
+            out[0] = cr;
+            out[1] = cg;
+            out[2] = cb;
+            out[3] = ca;
+        }
+    }
+
+    void step_ripples(float dt, uint32_t seed) {
+        const size_t n = static_cast<size_t>(w) * static_cast<size_t>(h);
+        if (dt > 0.0f) {
+            for (size_t i = 0; i < n; ++i) {
+                const float impulse = (enter[i] - leave[i] * 1.15f) * 0.42f;
+                if (impulse != 0.0f) {
+                    wave_cur[i] = std::clamp(wave_cur[i] + impulse, -1.1f, 1.1f);
+                }
+            }
+            // Occasional gentle ambient raindrops keep the water alive when still.
+            drop_timer += dt;
+            if (drop_timer >= 0.55f) {
+                drop_timer = std::fmod(drop_timer, 0.55f);
+                ++seq;
+                const int cx = std::clamp(static_cast<int>(rnd(seed, 0x9100U, seq) * static_cast<float>(w)), 0, w - 1);
+                const int cy = std::clamp(static_cast<int>(rnd(seed, 0x9101U, seq) * static_cast<float>(h)), 0, h - 1);
+                for (int dy = -1; dy <= 1; ++dy) {
+                    for (int dx = -1; dx <= 1; ++dx) {
+                        const int xx = std::clamp(cx + dx, 0, w - 1);
+                        const int yy = std::clamp(cy + dy, 0, h - 1);
+                        const float k = (dx == 0 && dy == 0) ? -0.38f : -0.14f;
+                        const size_t idx = static_cast<size_t>(yy) * static_cast<size_t>(w) + static_cast<size_t>(xx);
+                        wave_cur[idx] = std::clamp(wave_cur[idx] + k, -1.1f, 1.1f);
+                    }
+                }
+            }
+            const int substeps = std::clamp(static_cast<int>(std::lround(dt * 60.0f)), 1, 3);
+            for (int step = 0; step < substeps; ++step) {
+                for (int y = 0; y < h; ++y) {
+                    const int ym = std::max(0, y - 1);
+                    const int yp = std::min(h - 1, y + 1);
+                    const size_t r = static_cast<size_t>(y) * static_cast<size_t>(w);
+                    const size_t rm = static_cast<size_t>(ym) * static_cast<size_t>(w);
+                    const size_t rp = static_cast<size_t>(yp) * static_cast<size_t>(w);
+                    for (int x = 0; x < w; ++x) {
+                        const int xm = std::max(0, x - 1);
+                        const int xp = std::min(w - 1, x + 1);
+                        const size_t idx = r + static_cast<size_t>(x);
+                        const float sum = wave_cur[r + static_cast<size_t>(xm)] +
+                                          wave_cur[r + static_cast<size_t>(xp)] +
+                                          wave_cur[rm + static_cast<size_t>(x)] +
+                                          wave_cur[rp + static_cast<size_t>(x)];
+                        const bool border = x == 0 || x == w - 1 || y == 0 || y == h - 1;
+                        const float damp = border ? 0.90f : 0.974f;
+                        wave_next[idx] = std::clamp((sum * 0.5f - wave_prev[idx]) * damp, -1.1f, 1.1f);
+                    }
+                }
+                wave_prev.swap(wave_cur);
+                wave_cur.swap(wave_next);
+            }
+        }
+    }
+
+    void step_ink(float dt) {
+        if (dt > 0.0f) {
+            const float diff = std::min(0.34f, dt * 10.0f);
+            const float decay_a = std::exp(-dt / 2.4f);
+            const float decay_b = std::exp(-dt / 1.1f);
+            // Slight negative adv_y reads above, so wet ink seeps faintly downward.
+            advect_diffuse(field_a, field_b, 0.0f, -0.045f * static_cast<float>(h) * dt, 0.0f, diff,
+                           decay_a, decay_b, 0.0f);
+        }
+        const size_t n = static_cast<size_t>(w) * static_cast<size_t>(h);
+        for (size_t i = 0; i < n; ++i) {
+            const float sumi = leave[i] * 1.25f + enter[i] * 0.55f;
+            // Subtle vermilion accent only on fast entering edges, keeping sumi ink dominant.
+            const float red = enter[i] * smoothstep(0.20f, 0.60f, activity) * 0.45f;
+            const float rim_wash = rim[i] * 0.07f * std::min(1.0f, dt * 10.0f);
+            if (dt > 0.0f) {
+                field_a[i] = std::min(1.4f, field_a[i] + sumi + rim_wash);
+                field_b[i] = std::min(0.8f, field_b[i] + red);
+            }
+        }
+    }
+
+    void step_fireflies(float dt, uint32_t seed) {
+        if (dt > 0.0f) {
+            const float diff = std::min(0.24f, dt * 7.0f);
+            const float decay = std::exp(-dt / 0.85f);
+            advect_diffuse(field_a, field_b, 0.0f, 0.08f * static_cast<float>(h) * dt, 0.0f, diff, decay,
+                           decay, 0.0f);
+            const size_t n = static_cast<size_t>(w) * static_cast<size_t>(h);
+            for (size_t i = 0; i < n; ++i) {
+                const float dep = leave[i] * 0.95f + enter[i] * 0.45f;
+                if (dep > 0.01f) {
+                    field_a[i] = std::min(1.2f, field_a[i] + dep);
+                }
+            }
+            // Update and scatter existing interactive fireflies.
+            const float drag = std::exp(-dt * 1.4f);
+            for (size_t i = 0; i < particles.size();) {
+                MotionParticle& p = particles[i];
+                p.age += dt;
+                if (p.age >= p.life) {
+                    particles[i] = particles.back();
+                    particles.pop_back();
+                    continue;
+                }
+                const int gx = std::clamp(static_cast<int>(p.x * static_cast<float>(w)), 0, w - 1);
+                const int gy = std::clamp(static_cast<int>(p.y * static_cast<float>(h)), 0, h - 1);
+                const size_t idx = static_cast<size_t>(gy) * static_cast<size_t>(w) + static_cast<size_t>(gx);
+                if (motion[idx] > 0.15f) {
+                    const int xm = std::max(0, gx - 1);
+                    const int xp = std::min(w - 1, gx + 1);
+                    const int ym = std::max(0, gy - 1);
+                    const int yp = std::min(h - 1, gy + 1);
+                    const float dmx = cur_mask[static_cast<size_t>(gy) * static_cast<size_t>(w) + static_cast<size_t>(xp)] -
+                                      cur_mask[static_cast<size_t>(gy) * static_cast<size_t>(w) + static_cast<size_t>(xm)];
+                    const float dmy = cur_mask[static_cast<size_t>(yp) * static_cast<size_t>(w) + static_cast<size_t>(gx)] -
+                                      cur_mask[static_cast<size_t>(ym) * static_cast<size_t>(w) + static_cast<size_t>(gx)];
+                    const float push = motion[idx] * 0.75f * dt;
+                    p.vx += (-dmx * 0.9f + (p.variant % 2 == 0 ? 0.18f : -0.18f)) * push;
+                    p.vy += (-dmy * 0.9f - 0.25f) * push;
+                }
+                p.vx = p.vx * drag + std::sin(time_acc * 3.1f + p.phase) * 0.06f * dt;
+                p.vy = p.vy * drag + (-0.045f + std::cos(time_acc * 2.4f + p.phase) * 0.04f) * dt;
+                p.x += p.vx * dt;
+                p.y += p.vy * dt;
+                if (p.x < -0.15f || p.x > 1.15f || p.y < -0.15f || p.y > 1.15f) {
+                    particles[i] = particles.back();
+                    particles.pop_back();
+                    continue;
+                }
+                ++i;
+            }
+            // Spawn fresh fireflies along moving silhouette edges.
+            const int stride = std::max(1, static_cast<int>(n / 320));
+            const size_t offset = static_cast<size_t>(seq * 73U) % static_cast<size_t>(stride);
+            int spawned = 0;
+            for (size_t i = offset; i < n && spawned < 10 && particles.size() < kMaxParticles;
+                 i += static_cast<size_t>(stride)) {
+                if (motion[i] < 0.26f) {
+                    continue;
+                }
+                ++seq;
+                const int gx = static_cast<int>(i % static_cast<size_t>(w));
+                const int gy = static_cast<int>(i / static_cast<size_t>(w));
+                const int xm = std::max(0, gx - 1);
+                const int xp = std::min(w - 1, gx + 1);
+                const int ym = std::max(0, gy - 1);
+                const int yp = std::min(h - 1, gy + 1);
+                const float dmx = cur_mask[static_cast<size_t>(gy) * static_cast<size_t>(w) + static_cast<size_t>(xp)] -
+                                  cur_mask[static_cast<size_t>(gy) * static_cast<size_t>(w) + static_cast<size_t>(xm)];
+                const float dmy = cur_mask[static_cast<size_t>(yp) * static_cast<size_t>(w) + static_cast<size_t>(gx)] -
+                                  cur_mask[static_cast<size_t>(ym) * static_cast<size_t>(w) + static_cast<size_t>(gx)];
+                MotionParticle p;
+                p.x = (static_cast<float>(gx) + rnd(seed, 0x9200U, seq)) / static_cast<float>(w);
+                p.y = (static_cast<float>(gy) + rnd(seed, 0x9201U, seq)) / static_cast<float>(h);
+                p.vx = -dmx * 0.22f + (rnd(seed, 0x9202U, seq) - 0.5f) * 0.20f;
+                p.vy = -dmy * 0.22f - 0.06f - rnd(seed, 0x9203U, seq) * 0.14f;
+                p.age = 0.0f;
+                p.life = 1.3f + rnd(seed, 0x9204U, seq) * 1.4f;
+                p.size = 0.014f + rnd(seed, 0x9205U, seq) * 0.024f;
+                p.phase = rnd(seed, 0x9206U, seq) * kTau;
+                p.variant = static_cast<uint8_t>(seq % 3U);
+                particles.push_back(p);
+                ++spawned;
+            }
+        }
+    }
+
+    void step_aura(float dt, uint32_t seed) {
+        if (dt > 0.0f) {
+            // Substep upward flame advection so fast rising flames stay smooth.
+            const float total_rise = (0.42f + 0.55f * activity) * static_cast<float>(h) * dt;
+            const int sub = total_rise > 0.85f ? 2 : 1;
+            const float sdt = dt / static_cast<float>(sub);
+            const float diff = std::min(0.28f, sdt * 9.5f);
+            const float decay_a = std::exp(-sdt / (0.42f + 0.25f * activity));
+            const float decay_b = std::exp(-sdt / 0.48f);
+            const float rise = total_rise / static_cast<float>(sub);
+            const float sway = 0.032f * static_cast<float>(w) * sdt;
+            for (int s = 0; s < sub; ++s) {
+                advect_diffuse(field_a, field_b, 0.0f, rise, sway, diff, decay_a, decay_b, 0.0f);
+            }
+        }
+        const size_t n = static_cast<size_t>(w) * static_cast<size_t>(h);
+        const float rim_rate = dt > 0.0f ? std::min(1.0f, dt * 14.0f) : 0.65f;
+        for (size_t i = 0; i < n; ++i) {
+            const float move_e = leave[i] * 0.90f + enter[i] * 0.55f;
+            const float rim_e = rim[i] * (0.42f + 0.65f * activity) * rim_rate;
+            field_a[i] = std::min(1.25f, field_a[i] + rim_e + (dt > 0.0f ? move_e : 0.0f));
+            const float heat = (dt > 0.0f ? leave[i] * 0.65f + enter[i] * 0.45f : 0.0f) +
+                               rim[i] * activity * 0.55f * rim_rate;
+            field_b[i] = std::min(1.0f, field_b[i] + heat);
+        }
+        if (dt > 0.0f) {
+            for (size_t i = 0; i < particles.size();) {
+                MotionParticle& p = particles[i];
+                p.age += dt;
+                if (p.age >= p.life || p.y < -0.15f) {
+                    particles[i] = particles.back();
+                    particles.pop_back();
+                    continue;
+                }
+                p.x += (p.vx + std::sin(time_acc * 9.0f + p.phase) * 0.05f) * dt;
+                p.y += p.vy * dt;
+                p.vy -= 0.25f * dt;
+                ++i;
+            }
+            const int stride = std::max(1, static_cast<int>(n / 260));
+            const size_t offset = static_cast<size_t>(seq * 59U) % static_cast<size_t>(stride);
+            const int max_spawn = 2 + static_cast<int>(activity * 10.0f);
+            int spawned = 0;
+            for (size_t i = offset; i < n && spawned < max_spawn && particles.size() < 96;
+                 i += static_cast<size_t>(stride)) {
+                const float trigger = std::max(motion[i], rim[i] * (0.35f + activity));
+                if (trigger < 0.34f) {
+                    continue;
+                }
+                ++seq;
+                const int gx = static_cast<int>(i % static_cast<size_t>(w));
+                const int gy = static_cast<int>(i / static_cast<size_t>(w));
+                MotionParticle p;
+                p.x = (static_cast<float>(gx) + rnd(seed, 0x9300U, seq)) / static_cast<float>(w);
+                p.y = (static_cast<float>(gy) + rnd(seed, 0x9301U, seq)) / static_cast<float>(h);
+                p.vx = (rnd(seed, 0x9302U, seq) - 0.5f) * 0.14f;
+                p.vy = -0.35f - rnd(seed, 0x9303U, seq) * (0.45f + 0.55f * activity);
+                p.age = 0.0f;
+                p.life = 0.35f + rnd(seed, 0x9304U, seq) * 0.45f;
+                p.size = 0.020f + rnd(seed, 0x9305U, seq) * 0.030f;
+                p.phase = rnd(seed, 0x9306U, seq) * kTau;
+                p.variant = (motion[i] > 0.35f || activity > 0.25f) ? 1 : 0;
+                particles.push_back(p);
+                ++spawned;
+            }
+        }
+    }
+
+    void step(BackdropPreset preset, const MaskView& mask, int low_w, int low_h, double t_seconds, uint32_t seed) {
+        ensure_grid(low_w, low_h);
+        const bool time_valid = std::isfinite(t_seconds);
+        bool reset_now = !initialized;
+        float dt = 0.0f;
+        if (!time_valid) {
+            reset_now = true;
+        } else if (has_time) {
+            const double raw_dt = t_seconds - last_t;
+            if (raw_dt < 0.0 || raw_dt > 1.5) {
+                reset_now = true;
+            } else {
+                dt = std::clamp(static_cast<float>(raw_dt), 0.0f, 0.1f);
+            }
+        }
+        if (reset_now) {
+            reset();
+        }
+
+        downsample_mask(mask);
+        const size_t n = static_cast<size_t>(w) * static_cast<size_t>(h);
+        if (!initialized) {
+            prev_mask = cur_mask;
+            std::fill(enter.begin(), enter.end(), 0.0f);
+            std::fill(leave.begin(), leave.end(), 0.0f);
+            std::fill(motion.begin(), motion.end(), 0.0f);
+        } else {
+            double move_sum = 0.0;
+            double person_sum = 0.0;
+            for (size_t i = 0; i < n; ++i) {
+                const float diff = cur_mask[i] - prev_mask[i];
+                const float e = smoothstep(0.06f, 0.24f, diff);
+                const float l = smoothstep(0.06f, 0.24f, -diff);
+                enter[i] = e;
+                leave[i] = l;
+                motion[i] = std::max(e, l);
+                move_sum += static_cast<double>(motion[i]);
+                person_sum += cur_mask[i] > 0.25f ? 1.0 : 0.0;
+            }
+            const float denom = static_cast<float>(std::max(person_sum, static_cast<double>(n) * 0.08));
+            const float raw_act = saturate(static_cast<float>(move_sum) / (denom * 0.28f));
+            if (dt > 0.0f) {
+                const float tau = raw_act > activity ? 0.08f : 0.45f;
+                const float alpha = 1.0f - std::exp(-dt / tau);
+                activity += (raw_act - activity) * alpha;
+            }
+        }
+        compute_rim();
+        const bool first_frame = !initialized;
+        initialized = true;
+        has_time = time_valid;
+        last_t = time_valid ? t_seconds : 0.0;
+        time_acc += dt;
+
+        switch (preset) {
+        case BackdropPreset::Trails:
+            step_trails(dt);
+            break;
+        case BackdropPreset::Echo:
+            step_echo(dt, first_frame);
+            break;
+        case BackdropPreset::Ripples:
+            step_ripples(dt, seed);
+            break;
+        case BackdropPreset::Ink:
+            step_ink(dt);
+            break;
+        case BackdropPreset::Fireflies:
+            step_fireflies(dt, seed);
+            break;
+        case BackdropPreset::Aura:
+            step_aura(dt, seed);
+            break;
+        default:
+            break;
+        }
+        prev_mask = cur_mask;
+    }
+};
+
 struct Scene {
     BackdropPreset preset = BackdropPreset::Aurora;
     int w = 0;
@@ -294,6 +995,7 @@ struct Scene {
     uint32_t seed = 0;
     Clock clk;
     const NoiseTable* noise = nullptr;
+    const MotionState* motion = nullptr;
     std::vector<float> cols; // per-column tables, layout depends on the preset
     std::vector<Sprite> sprites;
     std::array<Wedge, kWedgesA> wedges_a{};
@@ -1060,6 +1762,616 @@ void draw_petal_row(const Sprite& s, float dy, float inv, int x_lo, int x_hi, fl
     }
 }
 
+void draw_streak_row(const Sprite& s, float dy, float inv, int x_lo, int x_hi, float* row) {
+    const float half_w = std::max(0.6f, s.p2);
+    for (int x = x_lo; x <= x_hi; ++x) {
+        const float dx = static_cast<float>(x) + 0.5f - s.cx;
+        const float lx = (dx * s.p0 + dy * s.p1) * inv; // along the streak, -1..1
+        if (lx <= -1.0f || lx >= 1.0f) {
+            continue;
+        }
+        const float ly = std::fabs(-dx * s.p1 + dy * s.p0); // across, pixels
+        if (ly >= half_w + 1.0f) {
+            continue;
+        }
+        const float across = 1.0f - smoothstep(0.0f, half_w + 0.5f, ly);
+        const float along = 1.0f - lx * lx;
+        const float a = across * along * s.alpha;
+        if (a <= 0.0f) {
+            continue;
+        }
+        float* p = row + x * 3;
+        p[0] += s.col.r * a;
+        p[1] += s.col.g * a;
+        p[2] += s.col.b * a;
+    }
+}
+
+// ---- neon (synthwave) ------------------------------------------------------
+
+constexpr uint32_t kStreamNeon = 0x800;
+constexpr float kNeonHorizon = 0.60f;
+
+constexpr std::array<Stop, 4> kNeonSky = {{
+    {0.00f, {0.045f, 0.025f, 0.145f}},
+    {0.34f, {0.165f, 0.045f, 0.300f}},
+    {0.52f, {0.560f, 0.115f, 0.420f}},
+    {0.60f, {0.980f, 0.320f, 0.480f}},
+}};
+
+void prepare_neon(Scene& sc) {
+    const size_t w = static_cast<size_t>(sc.w);
+    const float hf = static_cast<float>(sc.h);
+    sc.cols.assign(w, kNeonHorizon);
+    const float q1 = rnd(sc.seed, kStreamNeon, 0);
+    const float q2 = rnd(sc.seed, kStreamNeon, 1);
+    const float drift = sc.clk.cyc(1);
+    for (int x = 0; x < sc.w; ++x) {
+        const float ax = column_ax(sc, x);
+        // Jagged synthwave ridge with a valley in the centre for the sun.
+        const float px = (static_cast<float>(x) + 0.5f) / static_cast<float>(sc.w);
+        const float valley = 0.25f + 0.75f * smoothstep(0.10f, 0.45f, std::fabs(px - 0.5f));
+        const float h1 = std::fabs(std::sin(kTau * (0.72f * ax + q1 + drift)));
+        const float h2 = std::fabs(std::sin(kTau * (1.85f * ax + q2)));
+        sc.cols[static_cast<size_t>(x)] = kNeonHorizon - valley * (0.095f * h1 + 0.038f * h2);
+    }
+    sc.s0 = sc.clk.cyc(16); // perspective grid scroll phase
+    sc.s1 = 0.5f + 0.5f * sc.clk.wave(6);
+    for (uint32_t i = 0; i < 42; ++i) {
+        Sprite s;
+        s.type = Sprite::Type::Star;
+        s.cx = rnd(sc.seed, kStreamNeon + 2, i) * static_cast<float>(sc.w);
+        s.cy = rnd(sc.seed, kStreamNeon + 3, i) * hf * 0.42f;
+        s.ext = std::max(1.3f, hf * mixf(0.0045f, 0.0095f, rnd(sc.seed, kStreamNeon + 4, i)));
+        s.col = (i % 3 == 0) ? V3{0.65f, 0.95f, 1.0f} : V3{1.0f, 0.85f, 0.98f};
+        const int k = 12 + static_cast<int>(rnd(sc.seed, kStreamNeon + 5, i) * 20.0f);
+        s.alpha = 0.45f + 0.25f * sc.clk.wave(k, rnd(sc.seed, kStreamNeon + 6, i));
+        sc.sprites.push_back(s);
+    }
+}
+
+void row_neon(const Scene& sc, int y, float* row) {
+    const float v = row_v(sc, y);
+    const float hf = static_cast<float>(sc.h);
+    const float inv_w = 1.0f / static_cast<float>(sc.w);
+    constexpr float kSunCx = 0.50f;
+    constexpr float kSunCy = 0.45f;
+    constexpr float kSunRad = 0.165f;
+    constexpr V3 kCyan{0.10f, 0.94f, 1.00f};
+    constexpr V3 kMagenta{1.00f, 0.18f, 0.68f};
+    constexpr V3 kMountain{0.055f, 0.025f, 0.145f};
+    const bool floor = v >= kNeonHorizon;
+    const float depth = floor ? (v - kNeonHorizon) : 0.0f;
+    const float z = floor ? 0.52f / (depth + 0.045f) : 0.0f;
+    const float z_line = floor ? (z - sc.s0) : 0.0f;
+    const float z_frac = floor ? std::fabs(z_line - std::floor(z_line + 0.5f)) : 1.0f;
+    const float h_line_w = floor ? (0.030f + 0.045f * saturate(depth * 3.0f)) : 0.0f;
+    const float h_grid = floor ? (1.0f - smoothstep(h_line_w * 0.4f, h_line_w * 1.4f, z_frac)) : 0.0f;
+    const float floor_fade = floor ? smoothstep(0.015f, 0.13f, depth) : 0.0f;
+    const V3 sky_base = ramp(kNeonSky, v);
+    const float horizon_glow = bell((v - kNeonHorizon) * (1.0f / 0.055f)) * (0.45f + 0.15f * sc.s1);
+
+    for (int x = 0; x < sc.w; ++x) {
+        const float px = (static_cast<float>(x) + 0.5f) * inv_w;
+        if (!floor) {
+            V3 c = sky_base;
+            const float dx = (px - kSunCx) * sc.aspect;
+            const float dy = v - kSunCy;
+            const float r = std::sqrt(dx * dx + dy * dy);
+            c = c + V3{1.00f, 0.28f, 0.52f} * (0.34f / (1.0f + r * r * 14.0f));
+            const float disc = saturate((kSunRad - r) * hf + 0.5f);
+            if (disc > 0.0f) {
+                const float tv = saturate((dy + kSunRad) / (2.0f * kSunRad));
+                // Classic horizontal synthwave sun slices on the lower half.
+                float slice = 1.0f;
+                if (tv > 0.48f) {
+                    const float band = (tv - 0.48f) * 14.0f;
+                    const float f = band - std::floor(band);
+                    const float cut = mixf(0.10f, 0.42f, (tv - 0.48f) * (1.0f / 0.52f));
+                    slice = smoothstep(cut - 0.06f, cut + 0.06f, f);
+                }
+                const V3 sun_c = mix(V3{1.00f, 0.94f, 0.42f}, V3{1.00f, 0.18f, 0.56f}, tv);
+                c = mix(c, sun_c, disc * slice);
+            }
+            const float ridge = sc.cols[static_cast<size_t>(x)];
+            const float m_cov = saturate((v - ridge) * hf + 0.5f);
+            if (m_cov > 0.0f) {
+                const float rim = 1.0f - saturate((v - ridge) * hf * 0.45f);
+                c = mix(c, kMountain + kMagenta * (rim * 0.45f), m_cov);
+            }
+            c = c + kMagenta * (horizon_glow * 0.40f);
+            put(row, x, c);
+        } else {
+            V3 c = mix(V3{0.100f, 0.030f, 0.220f}, V3{0.025f, 0.015f, 0.085f}, saturate(depth * 2.4f));
+            const float gx = (px - 0.5f) * sc.aspect * z * 1.45f;
+            const float x_frac = std::fabs(gx - std::floor(gx + 0.5f));
+            const float v_line_w = 0.025f + 0.030f * saturate(depth * 2.5f);
+            const float v_grid = 1.0f - smoothstep(v_line_w * 0.4f, v_line_w * 1.5f, x_frac);
+            const float grid = std::max(h_grid, v_grid) * floor_fade;
+            const V3 grid_col = mix(kMagenta, kCyan, saturate(depth * 2.2f));
+            c = c + grid_col * (grid * 0.95f) + kMagenta * (horizon_glow * 0.55f);
+            put(row, x, c);
+        }
+    }
+}
+
+// ---- rain ------------------------------------------------------------------
+
+constexpr uint32_t kStreamRain = 0x850;
+
+void prepare_rain(Scene& sc) {
+    const float wf = static_cast<float>(sc.w);
+    const float hf = static_cast<float>(sc.h);
+    const size_t w = static_cast<size_t>(sc.w);
+    sc.cols.assign(w, 0.72f);
+    // Distant rainy skyline blocks (chunky, cel-friendly silhouettes).
+    const int blocks = 14;
+    for (int x = 0; x < sc.w; ++x) {
+        const float px = (static_cast<float>(x) + 0.5f) / wf;
+        const int b = std::clamp(static_cast<int>(px * static_cast<float>(blocks)), 0, blocks - 1);
+        const float h_val = 0.54f + 0.24f * rnd(sc.seed, kStreamRain, static_cast<uint32_t>(b));
+        sc.cols[static_cast<size_t>(x)] = h_val;
+    }
+    // Soft glowing city lights / bokeh along the lower half.
+    constexpr V3 kCityLights[4] = {
+        {1.00f, 0.72f, 0.32f}, {0.32f, 0.84f, 0.96f}, {1.00f, 0.44f, 0.56f}, {0.98f, 0.90f, 0.65f}};
+    for (uint32_t i = 0; i < 20; ++i) {
+        Sprite s;
+        s.type = Sprite::Type::Disc;
+        s.ext = hf * mixf(0.032f, 0.088f, rnd(sc.seed, kStreamRain + 1, i));
+        s.cx = rnd(sc.seed, kStreamRain + 2, i) * wf;
+        s.cy = hf * mixf(0.56f, 0.96f, rnd(sc.seed, kStreamRain + 3, i));
+        s.col = kCityLights[static_cast<size_t>(rnd(sc.seed, kStreamRain + 4, i) * 3.999f)];
+        const int kp = 8 + static_cast<int>(rnd(sc.seed, kStreamRain + 5, i) * 16.0f);
+        s.alpha = mixf(0.28f, 0.58f, rnd(sc.seed, kStreamRain + 6, i)) *
+                  (0.82f + 0.18f * sc.clk.wave(kp, rnd(sc.seed, kStreamRain + 7, i)));
+        s.p0 = 0.45f;
+        s.p1 = 0.35f;
+        sc.sprites.push_back(s);
+    }
+    // Diagonal anime rain streaks in two parallax layers.
+    constexpr float kAngle = 1.38f; // steep fall slanted slightly left
+    const float cs = std::cos(kAngle);
+    const float sn = std::sin(kAngle);
+    for (uint32_t i = 0; i < 84; ++i) {
+        const float z = rnd(sc.seed, kStreamRain + 8, i); // 0 far .. 1 near
+        const int cycles = 36 + static_cast<int>(z * 28.0f);
+        const float fall = sc.clk.cyc(cycles, rnd(sc.seed, kStreamRain + 9, i));
+        Sprite s;
+        s.type = Sprite::Type::Streak;
+        s.ext = std::max(4.5f, hf * mixf(0.040f, 0.092f, z));
+        const float x0 = -0.10f + 1.35f * rnd(sc.seed, kStreamRain + 10, i);
+        s.cx = (x0 - 0.22f * fall) * wf;
+        s.cy = (-0.12f + 1.24f * fall) * hf;
+        s.p0 = cs;
+        s.p1 = sn;
+        s.p2 = std::max(0.85f, hf * mixf(0.0026f, 0.0048f, z));
+        s.col = mix(V3{0.62f, 0.82f, 0.98f}, V3{0.88f, 0.96f, 1.00f}, z);
+        s.alpha = mixf(0.28f, 0.62f, z);
+        sc.sprites.push_back(s);
+    }
+}
+
+void row_rain(const Scene& sc, int y, float* row) {
+    const float v = row_v(sc, y);
+    const float hf = static_cast<float>(sc.h);
+    constexpr std::array<Stop, 4> kSky = {{
+        {0.00f, {0.035f, 0.060f, 0.130f}},
+        {0.45f, {0.075f, 0.125f, 0.225f}},
+        {0.78f, {0.110f, 0.175f, 0.280f}},
+        {1.00f, {0.070f, 0.115f, 0.195f}},
+    }};
+    const V3 sky = ramp(kSky, v);
+    constexpr V3 kBldg{0.030f, 0.050f, 0.105f};
+    for (int x = 0; x < sc.w; ++x) {
+        V3 c = sky;
+        const float top = sc.cols[static_cast<size_t>(x)];
+        const float cov = saturate((v - top) * hf * 0.6f + 0.5f);
+        if (cov > 0.0f) {
+            c = mix(c, kBldg, cov * 0.85f);
+        }
+        put(row, x, c);
+    }
+}
+
+// ---- trails (interactive neon ribbons) -------------------------------------
+
+constexpr uint32_t kStreamTrails = 0x900;
+
+void prepare_trails(Scene& sc) {
+    const size_t w = static_cast<size_t>(sc.w);
+    sc.cols.assign(w * 2, 0.0f);
+    const float p1 = sc.clk.cyc(2, rnd(sc.seed, kStreamTrails, 0));
+    const float p2 = sc.clk.cyc(-3, rnd(sc.seed, kStreamTrails + 1, 0));
+    for (int x = 0; x < sc.w; ++x) {
+        const float ax = column_ax(sc, x);
+        sc.cols[static_cast<size_t>(x)] = 0.34f + 0.10f * std::sin(kTau * (0.45f * ax + p1));
+        sc.cols[w + static_cast<size_t>(x)] = 0.66f + 0.09f * std::sin(kTau * (0.62f * ax + p2));
+    }
+}
+
+void row_trails(const Scene& sc, int y, float* row) {
+    const float v = row_v(sc, y);
+    const size_t w = static_cast<size_t>(sc.w);
+    const float inv_w = 1.0f / static_cast<float>(sc.w);
+    constexpr std::array<Stop, 3> kBase = {{
+        {0.00f, {0.028f, 0.035f, 0.115f}},
+        {0.55f, {0.068f, 0.042f, 0.185f}},
+        {1.00f, {0.032f, 0.095f, 0.185f}},
+    }};
+    constexpr std::array<Stop, 4> kTrailRamp = {{
+        {0.00f, {0.88f, 1.00f, 1.00f}}, // fresh: white-cyan
+        {0.32f, {0.10f, 0.86f, 1.00f}}, // electric cyan
+        {0.68f, {1.00f, 0.22f, 0.72f}}, // hot magenta
+        {1.00f, {0.38f, 0.14f, 0.90f}}, // deep violet
+    }};
+    const V3 bg_row = ramp(kBase, v);
+    const MotionState* m = sc.motion != nullptr && sc.motion->ready() ? sc.motion : nullptr;
+    for (int x = 0; x < sc.w; ++x) {
+        const float px = (static_cast<float>(x) + 0.5f) * inv_w;
+        // Subtle ambient neon ribbons keep the scene alive even when still.
+        const float d1 = v - sc.cols[static_cast<size_t>(x)];
+        const float d2 = v - sc.cols[w + static_cast<size_t>(x)];
+        V3 c = bg_row + V3{0.08f, 0.42f, 0.60f} * (bell(d1 * (1.0f / 0.11f)) * 0.28f) +
+               V3{0.58f, 0.14f, 0.48f} * (bell(d2 * (1.0f / 0.12f)) * 0.24f);
+        if (m != nullptr) {
+            const float inten = m->sample(m->field_a, px, v);
+            if (inten > 0.005f) {
+                const float age = saturate(m->sample(m->field_b, px, v));
+                const V3 tc = ramp(kTrailRamp, age);
+                const float glow = inten / (0.85f + 0.65f * inten);
+                // Soft shoulder keeps bright trails saturated rather than clipping to white.
+                c.r = (c.r + tc.r * glow) / (1.0f + 0.28f * glow);
+                c.g = (c.g + tc.g * glow) / (1.0f + 0.28f * glow);
+                c.b = (c.b + tc.b * glow) / (1.0f + 0.28f * glow);
+            }
+        }
+        put(row, x, c);
+    }
+}
+
+// ---- echo (interactive anime silhouette afterimages) -----------------------
+
+constexpr uint32_t kStreamEcho = 0x950;
+
+void prepare_echo(Scene& sc) {
+    sc.s0 = sc.clk.cyc(2, rnd(sc.seed, kStreamEcho, 0));
+    sc.s1 = 0.5f + 0.5f * sc.clk.wave(4);
+}
+
+void row_echo(const Scene& sc, int y, float* row) {
+    const float v = row_v(sc, y);
+    const float inv_w = 1.0f / static_cast<float>(sc.w);
+    constexpr std::array<Stop, 3> kStudio = {{
+        {0.00f, {0.055f, 0.042f, 0.135f}},
+        {0.55f, {0.110f, 0.062f, 0.220f}},
+        {1.00f, {0.165f, 0.070f, 0.205f}},
+    }};
+    const V3 base_v = ramp(kStudio, v);
+    const MotionState* m = sc.motion != nullptr && sc.motion->ready() ? sc.motion : nullptr;
+    for (int x = 0; x < sc.w; ++x) {
+        const float px = (static_cast<float>(x) + 0.5f) * inv_w;
+        const float dx = (px - 0.5f) * sc.aspect;
+        const float dy = v - 0.48f;
+        // Soft graphic studio spotlight + slowly drifting diagonal bands.
+        const float spot = 1.0f / (1.0f + (dx * dx + dy * dy) * 3.2f);
+        const float band = 0.5f + 0.5f * std::sin(kTau * (px * 1.4f + v * 0.75f + sc.s0));
+        V3 c = base_v + V3{0.24f, 0.12f, 0.34f} * (spot * (0.45f + 0.18f * sc.s1)) +
+               V3{0.07f, 0.04f, 0.12f} * (band * 0.35f);
+        if (m != nullptr) {
+            V3 ec;
+            float ea = 0.0f;
+            m->sample_echo_rgba(px, v, ec, ea);
+            if (ea > 0.004f) {
+                const float inv = 1.0f - saturate(ea);
+                c = {ec.r + c.r * inv, ec.g + c.g * inv, ec.b + c.b * inv};
+            }
+        }
+        put(row, x, c);
+    }
+}
+
+// ---- ripples (interactive 2D water wave tank) ------------------------------
+
+constexpr uint32_t kStreamRipples = 0x9a0;
+
+void prepare_ripples(Scene& sc) {
+    sc.s0 = rnd(sc.seed, kStreamRipples, 0) * 8.0f;
+    sc.s1 = sc.clk.cyc(8); // ambient ripple wave phase for static / render()
+    sc.s2 = sc.clk.cyc(1);
+}
+
+void row_ripples(const Scene& sc, int y, float* row) {
+    const float v = row_v(sc, y);
+    const float inv_w = 1.0f / static_cast<float>(sc.w);
+    constexpr std::array<Stop, 3> kWater = {{
+        {0.00f, {0.025f, 0.095f, 0.185f}},
+        {0.55f, {0.045f, 0.205f, 0.310f}},
+        {1.00f, {0.075f, 0.295f, 0.380f}},
+    }};
+    const V3 water = ramp(kWater, v);
+    const MotionState* m = sc.motion != nullptr && sc.motion->ready() ? sc.motion : nullptr;
+    const float step_x = m != nullptr ? (1.0f / static_cast<float>(std::max(1, m->w))) : 0.01f;
+    const float step_y = m != nullptr ? (1.0f / static_cast<float>(std::max(1, m->h))) : 0.01f;
+    const float shift = 8.0f * sc.s2 + sc.s0;
+
+    for (int x = 0; x < sc.w; ++x) {
+        const float px = (static_cast<float>(x) + 0.5f) * inv_w;
+        const float ax = px * sc.aspect;
+        const float caust = sc.noise->fbm2(ax * 1.6f + shift, v * 2.2f + 3.0f, 8);
+        V3 c = water + V3{0.05f, 0.14f, 0.17f} * smoothstep(0.42f, 0.78f, caust);
+        // Moonlit glow pool in the upper-right water.
+        const float mx = (px - 0.72f) * sc.aspect;
+        const float my = v - 0.24f;
+        c = c + V3{0.24f, 0.44f, 0.56f} * (0.45f / (1.0f + (mx * mx + my * my) * 6.0f));
+
+        float gx = 0.0f;
+        float gy = 0.0f;
+        float h_val = 0.0f;
+        if (m != nullptr) {
+            h_val = m->sample(m->wave_cur, px, v);
+            gx = (m->sample(m->wave_cur, px + step_x, v) - m->sample(m->wave_cur, px - step_x, v)) * 1.8f;
+            gy = (m->sample(m->wave_cur, px, v + step_y) - m->sample(m->wave_cur, px, v - step_y)) * 1.8f;
+        } else {
+            // Deterministic gentle rings when rendered statically (--image / tests).
+            const float r1 = std::hypot((px - 0.30f) * sc.aspect, v - 0.55f);
+            const float r2 = std::hypot((px - 0.74f) * sc.aspect, v - 0.42f);
+            const float w1 = std::sin(r1 * 26.0f - kTau * sc.s1) * std::exp(-r1 * 2.6f);
+            const float w2 = std::sin(r2 * 22.0f - kTau * sc.s1 * 1.0f) * std::exp(-r2 * 2.4f);
+            h_val = (w1 + w2) * 0.45f;
+            gx = (std::cos(r1 * 26.0f - kTau * sc.s1) * std::exp(-r1 * 2.6f) +
+                  std::cos(r2 * 22.0f - kTau * sc.s1) * std::exp(-r2 * 2.4f)) * 0.55f;
+            gy = -gx * 0.5f;
+        }
+        const float lit = gx * 0.72f - gy * 0.72f;
+        const float spec = saturate(lit);
+        const float ring_glow = spec * spec;
+        const float trough = saturate(-lit);
+        c = c * (1.0f - trough * 0.28f) + V3{0.18f, 0.58f, 0.72f} * saturate(h_val * 0.65f) +
+            V3{0.78f, 0.96f, 1.00f} * (ring_glow * 0.92f);
+        put(row, x, c);
+    }
+}
+
+// ---- ink (interactive sumi-e calligraphy wash on warm paper) ---------------
+
+constexpr uint32_t kStreamInk = 0x9f0;
+
+void prepare_ink(Scene& sc) {
+    const size_t w = static_cast<size_t>(sc.w);
+    sc.cols.assign(w, 0.80f);
+    const float q1 = rnd(sc.seed, kStreamInk, 0);
+    const float q2 = rnd(sc.seed, kStreamInk, 1);
+    const float drift = sc.clk.cyc(1);
+    for (int x = 0; x < sc.w; ++x) {
+        const float ax = column_ax(sc, x);
+        sc.cols[static_cast<size_t>(x)] = 0.79f + 0.055f * std::sin(kTau * (0.42f * ax + q1 + drift)) +
+                                          0.022f * std::sin(kTau * (1.35f * ax + q2));
+    }
+    sc.s0 = rnd(sc.seed, kStreamInk + 2, 0) * 16.0f;
+}
+
+void row_ink(const Scene& sc, int y, float* row) {
+    const float v = row_v(sc, y);
+    const float hf = static_cast<float>(sc.h);
+    const float inv_w = 1.0f / static_cast<float>(sc.w);
+    // Warm handmade washi parchment paper.
+    const V3 paper = mix(V3{0.945f, 0.918f, 0.862f}, V3{0.900f, 0.858f, 0.785f}, v);
+    constexpr V3 kSumi{0.105f, 0.120f, 0.175f};
+    constexpr V3 kMist{0.620f, 0.640f, 0.675f};
+    constexpr V3 kVermilion{0.835f, 0.220f, 0.175f};
+    const MotionState* m = sc.motion != nullptr && sc.motion->ready() ? sc.motion : nullptr;
+
+    for (int x = 0; x < sc.w; ++x) {
+        const float px = (static_cast<float>(x) + 0.5f) * inv_w;
+        const float grain = sc.noise->fbm2(px * sc.aspect * 2.4f + sc.s0, v * 3.0f, 16);
+        V3 c = paper * (0.965f + 0.055f * grain);
+        // Soft pale vermilion sun seal in the upper right.
+        const float sx = (px - 0.78f) * sc.aspect;
+        const float sy = v - 0.22f;
+        const float sun = saturate((0.088f - std::hypot(sx, sy)) * hf + 0.5f);
+        if (sun > 0.0f) {
+            c = mix(c, kVermilion, sun * 0.52f);
+        }
+        // Subtle distant ink-wash hills along the bottom.
+        const float ridge = sc.cols[static_cast<size_t>(x)];
+        const float hill = saturate((v - ridge) * hf * 0.45f + 0.5f);
+        if (hill > 0.0f) {
+            const float fade = smoothstep(0.0f, 0.14f, v - ridge);
+            c = mix(c, mix(kMist, paper, fade * 0.45f), hill * 0.55f);
+        }
+        if (m != nullptr) {
+            const float ink = m->sample(m->field_a, px, v);
+            const float red = m->sample(m->field_b, px, v);
+            if (ink > 0.01f) {
+                const float wash = saturate(ink / (0.60f + ink));
+                const float wet_rim = smoothstep(0.06f, 0.30f, ink) * (1.0f - smoothstep(0.40f, 0.80f, ink));
+                const V3 ink_col = mix(V3{0.34f, 0.39f, 0.45f}, kSumi, smoothstep(0.16f, 0.65f, ink));
+                c = mix(c, ink_col, wash * 0.92f) - V3{0.05f, 0.05f, 0.05f} * (wet_rim * 0.35f);
+            }
+            if (red > 0.03f) {
+                // Keep vermilion as a delicate calligraphic accent, never covering deep sumi.
+                const float r_wash = saturate(red / (0.85f + red)) * (1.0f - smoothstep(0.25f, 0.85f, ink) * 0.70f);
+                c = mix(c, kVermilion, r_wash * 0.55f);
+            }
+        }
+        put(row, x, c);
+    }
+}
+
+// ---- fireflies (interactive glowing swarm) ---------------------------------
+
+constexpr uint32_t kStreamFireflies = 0xa40;
+
+void prepare_fireflies(Scene& sc) {
+    const float wf = static_cast<float>(sc.w);
+    const float hf = static_cast<float>(sc.h);
+    const size_t w = static_cast<size_t>(sc.w);
+    sc.cols.assign(w, 0.85f);
+    const float q1 = rnd(sc.seed, kStreamFireflies, 0);
+    const float q2 = rnd(sc.seed, kStreamFireflies, 1);
+    for (int x = 0; x < sc.w; ++x) {
+        const float ax = column_ax(sc, x);
+        sc.cols[static_cast<size_t>(x)] = 0.82f + 0.050f * std::sin(kTau * (0.58f * ax + q1)) +
+                                          0.024f * std::sin(kTau * (1.95f * ax + q2));
+    }
+    constexpr V3 kFlyCols[3] = {
+        {1.00f, 0.94f, 0.42f}, {0.68f, 1.00f, 0.48f}, {0.42f, 0.96f, 0.88f}};
+    // Ambient fireflies drifting gently across the forest night.
+    for (uint32_t i = 0; i < 36; ++i) {
+        const float z = rnd(sc.seed, kStreamFireflies + 2, i);
+        Sprite s;
+        s.type = Sprite::Type::Disc;
+        s.ext = std::max(2.2f, hf * mixf(0.012f, 0.032f, z * z));
+        const int kx = (i % 2 == 0 ? 1 : -1) * (1 + static_cast<int>(z * 1.99f));
+        s.cx = wrap_x(sc, rnd(sc.seed, kStreamFireflies + 3, i), kx, s.ext);
+        const int ky = 3 + static_cast<int>(rnd(sc.seed, kStreamFireflies + 4, i) * 5.0f);
+        s.cy = hf * mixf(0.10f, 0.86f, rnd(sc.seed, kStreamFireflies + 5, i)) +
+               hf * 0.055f * sc.clk.wave(ky, rnd(sc.seed, kStreamFireflies + 6, i));
+        s.col = kFlyCols[static_cast<size_t>(i % 3U)];
+        const int kp = 10 + static_cast<int>(rnd(sc.seed, kStreamFireflies + 7, i) * 18.0f);
+        const float pulse = 0.45f + 0.55f * (0.5f + 0.5f * sc.clk.wave(kp, rnd(sc.seed, kStreamFireflies + 8, i)));
+        s.alpha = mixf(0.48f, 0.92f, z) * pulse;
+        s.p0 = 0.72f;
+        s.p1 = 0.0f;
+        sc.sprites.push_back(s);
+    }
+    // Live interactive particles spawned and swirled by movement.
+    if (sc.motion != nullptr && sc.motion->ready()) {
+        for (const MotionParticle& p : sc.motion->particles) {
+            const float t = saturate(p.age / std::max(p.life, 0.05f));
+            const float fade = smoothstep(0.0f, 0.12f, t) * (1.0f - smoothstep(0.55f, 1.0f, t));
+            if (fade <= 0.01f) {
+                continue;
+            }
+            const V3 col = kFlyCols[static_cast<size_t>(p.variant % 3U)];
+            Sprite halo;
+            halo.type = Sprite::Type::Disc;
+            halo.cx = p.x * wf;
+            halo.cy = p.y * hf;
+            halo.ext = std::max(2.5f, hf * p.size * (0.85f + 0.35f * (1.0f - t)));
+            halo.col = col;
+            halo.alpha = 0.85f * fade;
+            halo.p0 = 0.78f;
+            halo.p1 = 0.0f;
+            sc.sprites.push_back(halo);
+
+            Sprite core;
+            core.type = Sprite::Type::Star;
+            core.cx = halo.cx;
+            core.cy = halo.cy;
+            core.ext = std::max(1.5f, halo.ext * 0.42f);
+            core.col = {1.0f, 1.0f, 0.92f};
+            core.alpha = 0.90f * fade;
+            core.p0 = 0.35f;
+            sc.sprites.push_back(core);
+        }
+    }
+}
+
+void row_fireflies(const Scene& sc, int y, float* row) {
+    const float v = row_v(sc, y);
+    const float hf = static_cast<float>(sc.h);
+    const float inv_w = 1.0f / static_cast<float>(sc.w);
+    constexpr std::array<Stop, 3> kForest = {{
+        {0.00f, {0.020f, 0.045f, 0.110f}},
+        {0.58f, {0.045f, 0.135f, 0.175f}},
+        {1.00f, {0.065f, 0.205f, 0.165f}},
+    }};
+    const V3 bg = ramp(kForest, v);
+    const MotionState* m = sc.motion != nullptr && sc.motion->ready() ? sc.motion : nullptr;
+    for (int x = 0; x < sc.w; ++x) {
+        const float px = (static_cast<float>(x) + 0.5f) * inv_w;
+        V3 c = bg;
+        if (m != nullptr) {
+            const float wake = m->sample(m->field_a, px, v);
+            if (wake > 0.01f) {
+                const float g = wake / (1.0f + 0.6f * wake);
+                c = c + V3{0.42f, 0.64f, 0.28f} * (g * 0.55f);
+            }
+        }
+        const float ridge = sc.cols[static_cast<size_t>(x)];
+        const float cov = saturate((v - ridge) * hf * 0.8f + 0.5f);
+        if (cov > 0.0f) {
+            c = mix(c, V3{0.015f, 0.045f, 0.055f}, cov * 0.88f);
+        }
+        put(row, x, c);
+    }
+}
+
+// ---- aura (interactive anime spirit flame / ki) ----------------------------
+
+constexpr uint32_t kStreamAura = 0xa90;
+
+void prepare_aura(Scene& sc) {
+    const float wf = static_cast<float>(sc.w);
+    const float hf = static_cast<float>(sc.h);
+    sc.s0 = rnd(sc.seed, kStreamAura, 0) * 8.0f;
+    sc.s1 = sc.clk.cyc(1);
+    sc.s2 = sc.motion != nullptr && sc.motion->ready() ? sc.motion->activity : 0.0f;
+    if (sc.motion != nullptr && sc.motion->ready()) {
+        for (const MotionParticle& p : sc.motion->particles) {
+            const float t = saturate(p.age / std::max(p.life, 0.05f));
+            const float fade = smoothstep(0.0f, 0.10f, t) * (1.0f - smoothstep(0.45f, 1.0f, t));
+            if (fade <= 0.01f) {
+                continue;
+            }
+            Sprite s;
+            s.type = Sprite::Type::Streak;
+            s.cx = p.x * wf;
+            s.cy = p.y * hf;
+            s.ext = std::max(3.5f, hf * p.size * (1.0f + 0.6f * sc.s2));
+            s.p0 = 0.0f;
+            s.p1 = 1.0f; // rising vertically
+            s.p2 = std::max(1.0f, hf * 0.0055f);
+            s.col = p.variant != 0 ? V3{1.00f, 0.88f, 0.36f} : V3{0.38f, 0.92f, 1.00f};
+            s.alpha = 0.85f * fade;
+            sc.sprites.push_back(s);
+        }
+    }
+}
+
+void row_aura(const Scene& sc, int y, float* row) {
+    const float v = row_v(sc, y);
+    const float inv_w = 1.0f / static_cast<float>(sc.w);
+    constexpr std::array<Stop, 3> kCosmos = {{
+        {0.00f, {0.025f, 0.028f, 0.105f}},
+        {0.58f, {0.060f, 0.045f, 0.185f}},
+        {1.00f, {0.105f, 0.065f, 0.245f}},
+    }};
+    const V3 base = ramp(kCosmos, v);
+    const MotionState* m = sc.motion != nullptr && sc.motion->ready() ? sc.motion : nullptr;
+    // NoiseTable is periodic in y with period kNoiseN (64).
+    const float shift = static_cast<float>(kNoiseN) * sc.s1 + sc.s0;
+    for (int x = 0; x < sc.w; ++x) {
+        const float px = (static_cast<float>(x) + 0.5f) * inv_w;
+        const float shimmer = sc.noise->fbm2(px * sc.aspect * 2.2f + sc.s0, v * 2.5f + shift, 8);
+        V3 c = base + V3{0.06f, 0.14f, 0.28f} * (shimmer * (0.28f + 0.25f * sc.s2));
+        if (m != nullptr) {
+            const float e = m->sample(m->field_a, px, v);
+            const float heat = saturate(m->sample(m->field_b, px, v));
+            if (e > 0.008f) {
+                // Modulate rising energy with smooth noise so flames lick upward cleanly.
+                const float tongue = 0.68f + 0.52f * shimmer;
+                const float fl = (e * tongue) / (0.95f + 0.75f * e * tongue);
+                // Calm aura: royal blue -> electric cyan; fast movement ignites vibrant gold ki.
+                const V3 cool = mix(V3{0.10f, 0.34f, 0.96f}, V3{0.18f, 0.90f, 1.00f}, saturate(fl * 1.15f));
+                const V3 hot = mix(V3{1.00f, 0.58f, 0.12f}, V3{1.00f, 0.94f, 0.45f}, saturate(fl * 1.15f));
+                const V3 flame = mix(cool, hot, smoothstep(0.22f, 0.82f, heat));
+                c.r = (c.r + flame.r * fl) / (1.0f + 0.35f * fl);
+                c.g = (c.g + flame.g * fl) / (1.0f + 0.35f * fl);
+                c.b = (c.b + flame.b * fl) / (1.0f + 0.35f * fl);
+            }
+        } else {
+            // Static / --image fallback: subtle vertical spirit flame glow around centre.
+            const float dx = (px - 0.5f) * sc.aspect;
+            const float glow = bell(dx * (1.0f / 0.28f)) * smoothstep(0.05f, 0.85f, v);
+            c = c + V3{0.18f, 0.65f, 0.98f} * (glow * (0.35f + 0.35f * shimmer));
+        }
+        put(row, x, c);
+    }
+}
+
 // Draws the part of every sprite that falls on row y, in list order.
 void sprites_row(const Scene& sc, int y, float* row) {
     const float fy = static_cast<float>(y) + 0.5f;
@@ -1083,6 +2395,9 @@ void sprites_row(const Scene& sc, int y, float* row) {
             break;
         case Sprite::Type::Petal:
             draw_petal_row(s, dy, inv, x_lo, x_hi, row);
+            break;
+        case Sprite::Type::Streak:
+            draw_streak_row(s, dy, inv, x_lo, x_hi, row);
             break;
         }
     }
@@ -1115,6 +2430,22 @@ PresetOps preset_ops(BackdropPreset preset) {
         return {prepare_bokeh, row_bokeh, nullptr};
     case BackdropPreset::Sky:
         return {prepare_sky, row_sky, post_sky}; // the hills go over the clouds
+    case BackdropPreset::Neon:
+        return {prepare_neon, row_neon, nullptr};
+    case BackdropPreset::Rain:
+        return {prepare_rain, row_rain, nullptr};
+    case BackdropPreset::Trails:
+        return {prepare_trails, row_trails, nullptr};
+    case BackdropPreset::Echo:
+        return {prepare_echo, row_echo, nullptr};
+    case BackdropPreset::Ripples:
+        return {prepare_ripples, row_ripples, nullptr};
+    case BackdropPreset::Ink:
+        return {prepare_ink, row_ink, nullptr};
+    case BackdropPreset::Fireflies:
+        return {prepare_fireflies, row_fireflies, nullptr};
+    case BackdropPreset::Aura:
+        return {prepare_aura, row_aura, nullptr};
     }
     return {};
 }
@@ -1799,6 +3130,7 @@ struct BackdropPainter::Impl {
 
     NoiseTable noise;
     bool noise_ready = false;
+    MotionState motion;
     Scene scene;
     std::vector<uint8_t> low; // animated / blurred backdrop at reduced size
     int low_w = 0;
@@ -1816,7 +3148,7 @@ struct BackdropPainter::Impl {
     std::vector<uint8_t> mask_storage;
     std::vector<uint8_t> mask_scratch;
 
-    void render_animated(int w, int h, double t_seconds, int threads) {
+    void render_animated(int w, int h, double t_seconds, int threads, const MaskView* mask, bool interactive) {
         if (!noise_ready) {
             noise.build(seed);
             noise_ready = true;
@@ -1834,6 +3166,12 @@ struct BackdropPainter::Impl {
         scene.seed = seed;
         scene.clk = make_clock(t_seconds);
         scene.noise = &noise;
+        if (interactive && mask != nullptr && is_interactive_preset(spec.preset)) {
+            motion.step(spec.preset, *mask, low_w, low_h, t_seconds, seed);
+            scene.motion = &motion;
+        } else {
+            scene.motion = nullptr;
+        }
         prepare_scene(scene);
         render_scene(scene, low.data(), threads);
     }
@@ -1919,7 +3257,7 @@ struct BackdropPainter::Impl {
     // Prepares the backdrop of this frame; nullopt when it cannot be made. The
     // returned source points into this object and is valid until the next call.
     std::optional<BgSource> make_source(int w, int h, double t_seconds, int threads, const uint8_t* camera,
-                                        int camera_stride, const MaskView* mask) {
+                                        int camera_stride, const MaskView* mask, bool interactive) {
         BgSource solid;
         solid.color = spec.color;
         switch (spec.kind) {
@@ -1944,7 +3282,7 @@ struct BackdropPainter::Impl {
             render_blur(camera, camera_stride, w, h, mask, threads);
             return image_source(low.data(), low_w, low_h, low_w * 3);
         case BackdropKind::Animated:
-            render_animated(w, h, t_seconds, threads);
+            render_animated(w, h, t_seconds, threads, mask, interactive);
             return image_source(low.data(), low_w, low_h, low_w * 3);
         }
         return std::nullopt;
@@ -1963,7 +3301,14 @@ BackdropPainter::BackdropPainter(BackdropPainter&&) noexcept = default;
 BackdropPainter& BackdropPainter::operator=(BackdropPainter&&) noexcept = default;
 
 void BackdropPainter::set_spec(BackdropSpec spec) {
+    if (impl_->spec.kind != spec.kind || impl_->spec.preset != spec.preset) {
+        impl_->motion.reset();
+    }
     impl_->spec = std::move(spec);
+}
+
+void BackdropPainter::reset_interaction() {
+    impl_->motion.reset();
 }
 
 const BackdropSpec& BackdropPainter::spec() const {
@@ -2035,7 +3380,7 @@ bool BackdropPainter::render(uint8_t* dst, int w, int h, int stride, double t_se
         return false;
     }
     const std::optional<BgSource> bg =
-        impl_->make_source(w, h, t_seconds, threads, camera, camera_stride, mask);
+        impl_->make_source(w, h, t_seconds, threads, camera, camera_stride, mask, false);
     if (!bg) {
         return false;
     }
@@ -2063,7 +3408,7 @@ bool BackdropPainter::composite(uint8_t* dst, int dst_stride, const uint8_t* per
     // The blur keeps the person out with the mask as given: the edge options
     // only shape the final blend.
     const std::optional<BgSource> bg =
-        impl_->make_source(w, h, t_seconds, threads, person, person_stride, &mask);
+        impl_->make_source(w, h, t_seconds, threads, person, person_stride, &mask, true);
     if (!bg) {
         return false;
     }

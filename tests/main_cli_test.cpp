@@ -424,10 +424,12 @@ void test_immediate_actions(const std::string& bin) {
         const CmdResult r = run_binary(bin, {"--list-backdrops"});
         expect_exit(r, 0);
         for (const char* name : {"off", "blur", "aurora", "sunset", "sakura", "starfield", "speedlines", "bokeh",
-                                 "sky", "#rrggbb", "<file.jpg>"}) {
+                                 "sky", "neon", "rain", "trails", "echo", "ripples", "ink", "fireflies", "aura",
+                                 "#rrggbb", "<file.jpg>"}) {
             CHECK(contains(r.out, std::string("  ") + name + " "));
         }
         CHECK(contains(r.out, "(animated)"));
+        CHECK(contains(r.out, "(animated, interactive)"));
         CHECK(contains(r.out, "command line only"));
         // Says whether the two person-mask networks are part of the binary (the
         // packaging audit reads this line).
@@ -737,7 +739,8 @@ void test_live_backdrop(const std::string& bin, const fs::path& tmp) {
     CHECK(contains(child.out, "Pre-style: backdrop sakura, face smoothing 0.5"));
     const std::string status = http_get(port, "/api/status");
     CHECK(contains(status, "\"backdrops\":[\"none\",\"blur\",\"aurora\",\"sunset\",\"sakura\",\"starfield\","
-                           "\"speedlines\",\"bokeh\",\"sky\"],"));
+                           "\"speedlines\",\"bokeh\",\"sky\",\"neon\",\"rain\",\"trails\",\"echo\",\"ripples\","
+                           "\"ink\",\"fireflies\",\"aura\"],"));
     CHECK(contains(status, "\"matting\":\"pphumanseg"));
     CHECK(contains(http_get(port, "/snapshot.jpg"), "200 OK"));
     CHECK(wait_for_state(port, "\"backdrop\":\"sakura\""));

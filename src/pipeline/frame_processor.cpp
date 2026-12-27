@@ -928,6 +928,7 @@ void FrameProcessor::process(FrameRGB& in, int64_t now_ms, const RenderSettings&
         }
         if (resumed || mirror_changed) {
             segmenter_.reset_history();
+            painter_.reset_interaction();
         }
         seg_src_ = in.data.data();
         seg_w_ = w;

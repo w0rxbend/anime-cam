@@ -17,13 +17,19 @@
 //   <path>    an image supplied by the caller as an RGB buffer, cover-fitted
 //   presets   animated procedural pictures made of large soft shapes and a
 //             small palette, so that they survive an anime / cel style pass
-//             without flicker: aurora, sunset, sakura, starfield, speedlines,
-//             bokeh, sky
+//             without flicker:
+//               ambient:     aurora, sunset, sakura, starfield, speedlines,
+//                            bokeh, sky, neon, rain
+//               interactive: trails, echo, ripples, ink, fireflies, aura
 //
-// Animated presets are a pure function of (preset, time, size, seed): the same
-// arguments always give the same bytes, independent of the thread count. Every
-// preset loops seamlessly with period kBackdropLoopSeconds, so any timestamp
-// (large, negative, non-finite) is valid and precision never degrades.
+// Animated presets are a pure function of (preset, time, size, seed) when drawn
+// with render(): the same arguments always give the same bytes, independent of
+// the thread count. Every preset loops seamlessly with period kBackdropLoopSeconds,
+// so any timestamp (large, negative, non-finite) is valid and precision never
+// degrades. Interactive presets additionally feed the person's alpha mask across
+// successive composite() frames into a lightweight motion simulation (trails,
+// ripples, silhouette echoes, diffusing ink, particles, rising aura) that leaves
+// traces behind movement. Call reset_interaction() after a pause or mirror flip.
 // They are rendered at a reduced resolution and upsampled while compositing.
 //
 // The pixel functions validate their arguments and return false (doing nothing)
@@ -59,6 +65,14 @@ enum class BackdropPreset {
     Speedlines,
     Bokeh,
     Sky,
+    Neon,
+    Rain,
+    Trails,
+    Echo,
+    Ripples,
+    Ink,
+    Fireflies,
+    Aura,
 };
 
 struct BackdropSpec {
@@ -80,6 +94,7 @@ struct BackdropInfo {
     BackdropKind kind = BackdropKind::None;
     BackdropPreset preset = BackdropPreset::Aurora;
     bool animated = false;
+    bool interactive = false; // reacts to person movement across composite() frames
 };
 
 // "none", "blur" and the animated presets, in display order.
@@ -148,9 +163,14 @@ public:
     BackdropPainter(BackdropPainter&&) noexcept;
     BackdropPainter& operator=(BackdropPainter&&) noexcept;
 
-    // Switch backdrop. Keeps the image given with set_image().
+    // Switch backdrop. Keeps the image given with set_image(). Changing the
+    // preset clears any motion-interactive state.
     void set_spec(BackdropSpec spec);
     const BackdropSpec& spec() const;
+
+    // Clear motion trails, ripples, echoes and particles kept by interactive
+    // presets (call after a pause, mirror flip or scene cut).
+    void reset_interaction();
 
     // Layout seed of the animated presets (star / petal / disc positions ...).
     void set_seed(uint32_t seed);
